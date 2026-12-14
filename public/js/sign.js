@@ -1,4 +1,4 @@
-// Customer side: review an offert or ÄTA, fill in ROT/RUT details, sign with a drawn signature.
+// Customer side: review an offert or ÄTA, fill in ROT/RUT details, sign with BankID or a drawn signature.
 import { api } from './api.js';
 import { renderDocument, esc } from './document.js';
 import { kr } from '../shared/invoice.js';
@@ -18,6 +18,28 @@ const state = {
   },
   signature: { empty: true },
   receipt: null,
+  method: 'bankid',    // 'bankid' | 'drawn' – BankID first when the server offers it
+  bankid: null,        // running BankID order
+};
+
+const isMobile = window.matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad/i.test(navigator.userAgent);
+
+// BankID's recommended user messages (RFA codes).
+const BANKID_PENDING = {
+  outstandingTransaction: () => (state.bankid?.qrMode ? 'Starta BankID-appen i mobilen och skanna QR-koden.' : 'Tryck på Öppna BankID-appen för att signera.'),
+  noClient: () => 'Starta BankID-appen.',
+  started: () => 'Söker efter BankID, det kan ta en liten stund …',
+  userSign: () => 'Skriv in din säkerhetskod i BankID-appen och välj Skriv under.',
+  userCallConfirm: () => 'Bekräfta i BankID-appen.',
+  userMrtd: () => 'Följ instruktionerna i BankID-appen.',
+};
+const BANKID_FAILED = {
+  expiredTransaction: 'BankID-appen svarar inte. Kontrollera att den är startad och att du har internetanslutning. Om du inte har något giltigt BankID kan du skaffa ett hos din bank. Försök sedan igen.',
+  certificateErr: 'Det BankID du försöker använda är för gammalt eller spärrat. Använd ett annat BankID eller skaffa ett nytt hos din internetbank.',
+  userCancel: 'Åtgärden avbruten.',
+  cancelled: 'Åtgärden avbruten. Försök igen.',
+  startFailed: 'BankID-appen verkar inte finnas i din dator eller telefon. Installera den och skaffa ett BankID hos din internetbank.',
+  userDeclinedCall: 'Åtgärden avbruten.',
 };
 
 function toast(msg, type = '') {
@@ -76,21 +98,132 @@ function signForm(s) {
   const d = s.document;
   const needsRot = s.kind === 'offert' && d.calc.deductionType && d.calc.deductionType !== 'none';
   const f = state.form;
+  const methods = s.signMethods || ['drawn'];
+  const bankid = state.method === 'bankid';
+  const label = s.kind === 'ata' ? 'ÄTA' : 'offert';
   return `${needsRot ? rotForm(d.calc) : ''}
   <section class="card sign-box no-print"><h2>Godkänn ${KIND[s.kind] || 'dokumentet'}</h2>
+    ${methods.length > 1 ? `<div class="field"><label>Hur vill du signera?</label><div class="seg" role="group">
+      <button type="button" data-method="bankid" aria-pressed="${bankid}">BankID</button>
+      <button type="button" data-method="drawn" aria-pressed="${!bankid}">Rita signatur</button></div></div>` : ''}
     <div class="grid2">${field('E-post (för kvitto)', 'email', { type: 'email', attrs: 'autocomplete="email"' })}${field('Mobil', 'phone', { type: 'tel', attrs: 'autocomplete="tel"' })}</div>
-    ${field('Ditt namn', 'signerName', { attrs: 'autocomplete="name"' })}
+    ${bankid ? '' : `${field('Ditt namn', 'signerName', { attrs: 'autocomplete="name"' })}
     <label>Signera med fingret eller musen</label>
     <div class="sig-wrap"><canvas class="sig-pad" id="sig" aria-label="Signaturyta"></canvas><div class="sig-hint" id="sig-hint">Rita din signatur här</div></div>
-    <div class="row" style="justify-content:flex-end;margin:6px 0 12px"><button type="button" class="btn small ghost" data-action="clear-sig">Rensa</button></div>
+    <div class="row" style="justify-content:flex-end;margin:6px 0 12px"><button type="button" class="btn small ghost" data-action="clear-sig">Rensa</button></div>`}
     <label class="check"><input type="checkbox" data-key="accept" ${f.accept ? 'checked' : ''}> Jag har läst ${KIND[s.kind] || 'dokumentet'} inklusive villkor och beställer arbetet enligt ovan.</label>
-    <button type="button" class="btn primary block" style="margin-top:14px" data-action="sign" ${state.busy ? 'disabled' : ''}>${state.busy ? '<span class="spinner"></span>' : ''}✔ Godkänn ${s.kind === 'ata' ? 'ÄTA' : 'offert'}</button>
+    ${bankid
+    ? `<div id="bankid-panel" style="margin-top:14px">${bankidPanel()}</div>`
+    : `<button type="button" class="btn primary block" style="margin-top:14px" data-action="sign" ${state.busy ? 'disabled' : ''}>${state.busy ? '<span class="spinner"></span>' : ''}✔ Godkänn ${label}</button>`}
     <details style="margin-top:14px"><summary class="small muted" style="cursor:pointer">Vill du inte godkänna?</summary>
       <div class="field" style="margin-top:8px"><label for="f-declineReason">Meddelande till hantverkaren (valfritt)</label>
         <textarea id="f-declineReason" data-key="declineReason" style="min-height:70px">${esc(f.declineReason)}</textarea></div>
       <button type="button" class="btn danger small" data-action="decline">Avböj</button></details>
-    <p class="hint" style="margin-top:12px">Vid godkännandet sparas namn, signatur, tidpunkt, IP-adress och ett kontrollvärde för dokumentet som bevis på avtalet.</p>
+    <p class="hint" style="margin-top:12px">Vid godkännandet sparas ${bankid ? 'namn och personnummer från BankID, BankID-underskriften' : 'namn, signatur'}, tidpunkt, IP-adress och ett kontrollvärde för dokumentet som bevis på avtalet.</p>
   </section>`;
+}
+
+function bankidPanel() {
+  const b = state.bankid;
+  const label = state.share.kind === 'ata' ? 'ÄTA' : 'offert';
+  if (!b || b.status === 'failed') {
+    return `${b?.message ? `<div class="notice" role="alert">${esc(b.message)}</div>` : ''}
+      <button type="button" class="btn bankid-btn block" data-action="bankid-start" ${state.busy ? 'disabled' : ''}>${state.busy ? '<span class="spinner"></span>' : ''}Signera ${label} med BankID</button>`;
+  }
+  const universal = `https://app.bankid.com/?autostarttoken=${encodeURIComponent(b.autoStartToken)}&redirect=null`;
+  const local = `bankid:///?autostarttoken=${encodeURIComponent(b.autoStartToken)}&redirect=null`;
+  const qr = `<div class="bankid-qr" aria-label="QR-kod för BankID">${b.qr}</div>`;
+  return `<div class="bankid-box">
+    <p class="bankid-msg" role="status" aria-live="polite">${esc(b.message)}</p>
+    ${b.qrMode
+    ? `${qr}<p class="small muted">Öppna BankID-appen, tryck på QR-symbolen och skanna koden.</p>
+       <a class="btn small ghost" href="${isMobile ? universal : local}" data-action="bankid-same-device">BankID på den här enheten</a>`
+    : `<a class="btn bankid-btn block" href="${universal}">Öppna BankID-appen</a>
+       <button type="button" class="btn small ghost" data-action="bankid-qr">BankID på en annan enhet (QR-kod)</button>`}
+    <button type="button" class="btn small ghost danger" data-action="bankid-cancel">Avbryt</button>
+  </div>`;
+}
+
+function updateBankIdPanel({ full = false } = {}) {
+  const panel = $('#bankid-panel');
+  if (!panel) return;
+  const b = state.bankid;
+  const qrEl = panel.querySelector('.bankid-qr');
+  const msgEl = panel.querySelector('.bankid-msg');
+  if (!full && b?.status === 'pending' && msgEl && (qrEl || !b.qrMode)) {
+    msgEl.textContent = b.message;
+    if (qrEl) qrEl.innerHTML = b.qr;
+    return;
+  }
+  panel.innerHTML = bankidPanel();
+}
+
+function customerPayload() {
+  const f = state.form;
+  return {
+    email: f.email || undefined, phone: f.phone || undefined,
+    buyers: f.buyers.filter((b) => b.name || b.personalNumber),
+    propertyType: f.propertyType, propertyId: f.propertyId, brfOrgNumber: f.brfOrgNumber, apartmentNumber: f.apartmentNumber,
+  };
+}
+
+async function startBankId() {
+  const missing = clientMissing();
+  if (missing.length) { toast(`Fyll i ${missing.join(', ')}.`, 'error'); return; }
+  state.busy = true;
+  updateBankIdPanel({ full: true });
+  try {
+    const r = await api.bankidStart(token, { accept: true, customer: customerPayload() });
+    state.bankid = { ...r, status: 'pending', hintCode: 'outstandingTransaction', qrMode: !isMobile };
+    state.bankid.message = BANKID_PENDING.outstandingTransaction();
+    state.busy = false;
+    updateBankIdPanel({ full: true });
+    pollBankId(r.orderRef);
+  } catch (err) {
+    state.busy = false;
+    state.bankid = { status: 'failed', message: err.message };
+    updateBankIdPanel({ full: true });
+    if (err.status === 409) await load();
+  }
+}
+
+async function pollBankId(orderRef) {
+  await new Promise((r) => { setTimeout(r, 1000); });
+  const b = state.bankid;
+  if (!b || b.orderRef !== orderRef || b.status !== 'pending') return;
+  let res;
+  try {
+    res = await api.bankidCollect(token, orderRef);
+  } catch (err) {
+    if (err.status === 409) { state.bankid = null; toast(err.message, 'error'); await load(); return; }
+    if (!err.status || err.status >= 500) { pollBankId(orderRef); return; } // temporary network problem: keep trying
+    state.bankid = { status: 'failed', message: err.message };
+    updateBankIdPanel({ full: true });
+    return;
+  }
+  if (state.bankid?.orderRef !== orderRef) return; // cancelled meanwhile
+  if (res.status === 'pending') {
+    Object.assign(b, { hintCode: res.hintCode, qr: res.qr || b.qr });
+    b.message = (BANKID_PENDING[res.hintCode] || BANKID_PENDING.outstandingTransaction)();
+    updateBankIdPanel();
+    pollBankId(orderRef);
+  } else if (res.status === 'failed') {
+    state.bankid = { status: 'failed', message: BANKID_FAILED[res.hintCode] || 'Okänt fel. Försök igen.' };
+    updateBankIdPanel({ full: true });
+  } else {
+    state.bankid = null;
+    state.receipt = { method: 'BankID', signerName: res.signerName, personalNumber: res.personalNumber, decidedAt: res.decidedAt, docHash: res.docHash };
+    state.share.status = 'signed';
+    render();
+    window.scrollTo(0, 0);
+  }
+}
+
+async function cancelBankId() {
+  const b = state.bankid;
+  state.bankid = null;
+  updateBankIdPanel({ full: true });
+  if (b?.orderRef) await api.bankidCancel(token, b.orderRef).catch(() => {});
 }
 
 function paper(doc) {
@@ -107,9 +240,9 @@ function render() {
     const r = state.receipt;
     root.innerHTML = `<section class="card receipt"><div class="big">✅</div><h1>Tack! ${s.kind === 'ata' ? 'ÄTA-arbetet är godkänt' : 'Offerten är godkänd'}.</h1>
       <p>${esc(d.company?.name || 'Hantverkaren')} har fått besked.</p>
-      <p class="small muted">Godkänt ${fmtDateTime(r.decidedAt)}<br>Dokument-ID ${esc(String(r.docHash).slice(0, 16))}</p>
+      <p class="small muted">${r.method === 'BankID' ? `Signerat med BankID av ${esc(r.signerName)}<br>` : ''}Godkänt ${fmtDateTime(r.decidedAt)}<br>Dokument-ID ${esc(String(r.docHash).slice(0, 16))}</p>
       <button type="button" class="btn" data-action="print">🖨 Spara kopia som PDF</button></section>
-      ${paper({ ...d, signature: { signerName: state.form.signerName, signatureImage: r.signatureImage, decidedAt: r.decidedAt, docHash: r.docHash } })}`;
+      ${paper({ ...d, signature: { method: r.method, signerName: r.signerName || state.form.signerName, personalNumber: r.personalNumber, signatureImage: r.signatureImage, decidedAt: r.decidedAt, docHash: r.docHash } })}`;
     fitPaper();
     return;
   }
@@ -121,7 +254,7 @@ function render() {
     ${paper(d)}
     ${open ? signForm(s) : `<div class="row no-print" style="margin-top:12px"><button type="button" class="btn" data-action="print">🖨 Skriv ut / PDF</button></div>`}`;
   fitPaper();
-  if (open) setupPad();
+  if (open && state.method === 'drawn') setupPad();
 }
 
 function fitPaper() {
@@ -207,8 +340,10 @@ function clientMissing() {
     }
   }
   if (f.email && !validEmail(f.email)) missing.push('en giltig e-postadress');
-  if (f.signerName.trim().length < 2) missing.push('ditt namn');
-  if (state.signature.empty) missing.push('din signatur');
+  if (state.method === 'drawn') {
+    if (f.signerName.trim().length < 2) missing.push('ditt namn');
+    if (state.signature.empty) missing.push('din signatur');
+  }
   if (!f.accept) missing.push('kryss i rutan att du godkänner');
   return missing;
 }
@@ -223,12 +358,7 @@ async function sign() {
   if (btn) btn.disabled = true;
   try {
     const res = await api.sign(token, {
-      signerName: f.signerName.trim(), signatureImage: sig, accept: true,
-      customer: {
-        email: f.email || undefined, phone: f.phone || undefined,
-        buyers: f.buyers.filter((b) => b.name || b.personalNumber),
-        propertyType: f.propertyType, propertyId: f.propertyId, brfOrgNumber: f.brfOrgNumber, apartmentNumber: f.apartmentNumber,
-      },
+      signerName: f.signerName.trim(), signatureImage: sig, accept: true, customer: customerPayload(),
     });
     state.receipt = { ...res, signatureImage: sig };
     state.share.status = 'signed';
@@ -270,10 +400,21 @@ document.addEventListener('change', (e) => {
 document.addEventListener('click', (e) => {
   const prop = e.target.closest('[data-prop]');
   if (prop) { state.form.propertyType = prop.dataset.prop; rerenderKeepingSignature(); return; }
+  const method = e.target.closest('[data-method]');
+  if (method) {
+    if (state.bankid?.status === 'pending') { toast('Avbryt BankID först.', 'error'); return; }
+    state.method = method.dataset.method;
+    state.bankid = null;
+    rerenderKeepingSignature();
+    return;
+  }
   const el = e.target.closest('[data-action]');
   if (!el) return;
   const a = el.dataset.action;
   if (a === 'sign') sign();
+  else if (a === 'bankid-start') startBankId();
+  else if (a === 'bankid-cancel') cancelBankId();
+  else if (a === 'bankid-qr') { if (state.bankid) { state.bankid.qrMode = true; state.bankid.message = BANKID_PENDING.outstandingTransaction(); updateBankIdPanel({ full: true }); } }
   else if (a === 'decline') decline();
   else if (a === 'clear-sig') { pad?.clear(); if (!$('#sig-hint')) $('.sig-wrap').insertAdjacentHTML('beforeend', '<div class="sig-hint" id="sig-hint">Rita din signatur här</div>'); }
   else if (a === 'add-buyer') { state.form.buyers.push({ name: '', personalNumber: '' }); rerenderKeepingSignature(); }
@@ -282,7 +423,7 @@ document.addEventListener('click', (e) => {
 
 // Re-render the form without losing a drawn signature.
 function rerenderKeepingSignature() {
-  const had = !state.signature.empty && pad ? pad.canvas.toDataURL() : null;
+  const had = state.method === 'drawn' && !state.signature.empty && pad?.canvas.isConnected ? pad.canvas.toDataURL() : null;
   const y = window.scrollY;
   render();
   window.scrollTo(0, y);
@@ -301,6 +442,8 @@ function rerenderKeepingSignature() {
 async function load() {
   try {
     state.share = await api.publicShare(token);
+    const methods = state.share.signMethods || ['drawn'];
+    if (!methods.includes(state.method)) state.method = methods[0];
     render();
   } catch (err) {
     root.innerHTML = `<section class="card empty"><div class="icon">🔍</div><h1>Dokumentet hittades inte</h1>

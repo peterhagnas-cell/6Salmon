@@ -1,7 +1,7 @@
 // End-to-end test: starts the server in demo mode and drives the UI in Chromium
 // through the whole business flow: company profile and price list → photo →
 // AI calculation → questions → kalkyl → offert sent as a link → the customer
-// signs with ROT details on their phone → ÄTA approved the same way →
+// signs with ROT details and a drawn signature → ÄTA approved with (demo) BankID →
 // fakturaunderlag with ÄTA, actual hours, CSV and PDF.
 // Run: npm run test:e2e   (SCREENSHOTS=dir to save images)
 import { test, before, after } from 'node:test';
@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from '../../server/app.js';
 import { createMockAI } from '../../server/ai/mock.js';
+import { createDemoBankId } from '../../server/lib/bankid.js';
 import { roomAreas, enrichMaterials } from '../../public/shared/quantities.js';
 import { linesFromPlan } from '../../public/shared/pricing.js';
 import { calculateDocument, kr } from '../../public/shared/invoice.js';
@@ -49,7 +50,7 @@ function watch(p, label) {
 }
 
 before(async () => {
-  const app = createApp({ ai: createMockAI({ delayMs: 150 }), rateLimit: { max: 1000, windowMs: 60_000 } });
+  const app = createApp({ ai: createMockAI({ delayMs: 150 }), bankid: createDemoBankId({ user: { personalNumber: '198112189876', name: 'Anna Svensson' } }), rateLimit: { max: 1000, windowMs: 60_000 } });
   await new Promise((r) => { server = app.listen(0, r); });
   base = `http://127.0.0.1:${server.address().port}`;
   browser = await chromium.launch();
@@ -220,6 +221,8 @@ test('företagsflöde: kalkyl → signerad offert med ROT → ÄTA → fakturaun
   assert.equal(await cust.getByText('Intern marginal').count(), 0);
   await cust.getByRole('heading', { name: 'Uppgifter för ROT-avdrag' }).waitFor();
   await shot(cust, '08-kund-offert');
+  assert.equal(await cust.locator('[data-method="bankid"]').getAttribute('aria-pressed'), 'true', 'BankID is the default method');
+  await cust.getByRole('button', { name: 'Rita signatur' }).click();
   await cust.getByRole('button', { name: /Godkänn offert/ }).click();
   await cust.getByText(/Fyll i .*personnummer/).waitFor();
   await cust.getByLabel('Köpare 1, namn').fill('Anna Svensson');
@@ -271,14 +274,23 @@ test('företagsflöde: kalkyl → signerad offert med ROT → ÄTA → fakturaun
   const cust2 = await customerPage(ataUrl);
   await cust2.getByRole('heading', { name: /ÄTA från Målarfirman/ }).waitFor();
   assert.equal(await cust2.getByRole('heading', { name: /Uppgifter för ROT/ }).count(), 0, 'no ROT form for ÄTA');
-  await cust2.getByLabel('Ditt namn').fill('Anna Svensson');
-  await drawSignature(cust2);
+  // Signed with BankID (demo client: pending twice, then complete)
   await cust2.getByLabel(/Jag har läst ÄTA-arbetet/).check();
-  await cust2.getByRole('button', { name: /Godkänn ÄTA/ }).click();
-  await cust2.getByRole('heading', { name: /Tack! ÄTA-arbetet är godkänt/ }).waitFor();
+  await cust2.getByRole('button', { name: /Signera ÄTA med BankID/ }).click();
+  // On a phone: a link that starts the BankID app on this device, or QR for another device
+  const open = cust2.getByRole('link', { name: 'Öppna BankID-appen' });
+  assert.match(await open.getAttribute('href'), /^https:\/\/app\.bankid\.com\/\?autostarttoken=[\w-]+&redirect=null$/);
+  await cust2.getByRole('button', { name: /BankID på en annan enhet/ }).click();
+  await cust2.locator('.bankid-qr svg').waitFor();
+  assert.match(await cust2.locator('.bankid-msg').innerText(), /BankID/);
+  await shot(cust2, '13-kund-bankid');
+  await docShot(cust2, '7-kund-bankid', cust2.locator('.bankid-qr'));
+  await cust2.getByRole('heading', { name: /Tack! ÄTA-arbetet är godkänt/ }).waitFor({ timeout: 20_000 });
+  await cust2.getByText('Signerat med BankID av Anna Svensson').waitFor();
   await cust2.context().close();
   await page.getByRole('button', { name: /Uppdatera status/ }).click();
   await page.getByText(/ÄTA .* är godkänd av kunden/).waitFor();
+  await page.getByText(/av Anna Svensson \(BankID\)/).waitFor();
 
   // ---- 10. Fakturaunderlag ----
   await page.getByRole('tab', { name: 'Faktura' }).click();

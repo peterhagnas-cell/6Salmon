@@ -8,6 +8,8 @@ import { formatPersonalNumber } from '../public/shared/validate.js';
 import { AppError } from './lib/errors.js';
 import { createRateLimiter } from './lib/rate-limit.js';
 import { createShareStore } from './lib/shares.js';
+import QRCode from 'qrcode';
+import { qrData } from './lib/bankid.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(here, '..', 'public');
@@ -85,10 +87,13 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 /**
  * @param {{ai: {analyze:Function, ata:Function, demo:boolean, model:string},
  *          shares?: ReturnType<typeof createShareStore>, mailer?: {send:Function}|null,
- *          accessCode?: string, publicUrl?: string, rateLimit?: {max:number, windowMs:number}}} deps
+ *          accessCode?: string, publicUrl?: string, rateLimit?: {max:number, windowMs:number},
+ *          bankid?: {sign:Function, collect:Function, cancel:Function}|null, allowDrawnSignature?: boolean}} deps
  */
 export function createApp({ ai, shares = createShareStore(), mailer = null, accessCode = '', publicUrl = '',
-  rateLimit = { max: 40, windowMs: 15 * 60_000 } }) {
+  rateLimit = { max: 40, windowMs: 15 * 60_000 }, bankid = null, allowDrawnSignature = true }) {
+  const drawnAllowed = allowDrawnSignature || !bankid;
+  const signMethods = [...(bankid ? ['bankid'] : []), ...(drawnAllowed ? ['drawn'] : [])];
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -102,7 +107,7 @@ export function createApp({ ai, shares = createShareStore(), mailer = null, acce
 
   app.get('/api/health', (req, res) => res.json({ ok: true }));
   app.get('/api/config', (req, res) => {
-    res.json({ demo: ai.demo, model: ai.model, emailEnabled: Boolean(mailer), accessCodeRequired: Boolean(accessCode) });
+    res.json({ demo: ai.demo, model: ai.model, models: ai.models || null, emailEnabled: Boolean(mailer), accessCodeRequired: Boolean(accessCode) });
   });
 
   // Optional shared access code so strangers can't spend your API credits.
@@ -112,6 +117,8 @@ export function createApp({ ai, shares = createShareStore(), mailer = null, acce
   };
   const limiter = createRateLimiter(rateLimit);
   const publicLimiter = createRateLimiter({ max: Math.max(60, rateLimit.max * 3), windowMs: rateLimit.windowMs });
+  // The BankID page polls about once a second while the customer signs.
+  const pollLimiter = createRateLimiter({ max: Math.max(1200, rateLimit.max * 30), windowMs: rateLimit.windowMs });
   const origin = (req) => publicUrl || `${req.protocol}://${req.get('host')}`;
 
   // ---- AI ----
@@ -159,7 +166,7 @@ export function createApp({ ai, shares = createShareStore(), mailer = null, acce
   app.get('/api/public/shares/:token', publicLimiter, (req, res, next) => {
     const view = shares.publicView(req.params.token);
     if (!view) return next(new AppError(404, 'Länken är ogiltig eller har tagits bort.'));
-    return res.json(view);
+    return res.json({ ...view, signMethods });
   });
 
   const REASONS = {
@@ -180,19 +187,28 @@ export function createApp({ ai, shares = createShareStore(), mailer = null, acce
     } catch (err) { console.warn('[notify] kunde inte mejla:', err.message); }
   }
 
+  /** Open document + valid ROT/RUT details, or throws. Returns the view and the cleaned customer details. */
+  function prepareSigning(token, inputCustomer) {
+    const view = shares.publicView(token, { markViewed: false });
+    if (!view) throw new AppError(404, REASONS.not_found);
+    if (!['sent', 'viewed'].includes(view.status)) throw new AppError(409, REASONS[view.status] || 'Dokumentet kan inte signeras.');
+    const deductionType = view.document?.calc?.deductionType;
+    const customer = { ...inputCustomer, buyers: inputCustomer.buyers.filter((b) => b.name || b.personalNumber) };
+    if (view.kind === 'offert' && deductionType && deductionType !== 'none') {
+      const missing = missingDeductionDetails(customer, deductionType);
+      if (missing.length) throw new AppError(400, `Uppgifter för ${deductionType}-avdrag saknas: ${missing.join(', ')}.`);
+      customer.buyers = customer.buyers.map((b) => ({ ...b, personalNumber: formatPersonalNumber(b.personalNumber) }));
+    }
+    return { view, customer };
+  }
+
+  const client = (req) => ({ ip: req.ip, userAgent: String(req.get('user-agent') || '').slice(0, 300) });
+
   app.post('/api/public/shares/:token/sign', publicLimiter, async (req, res, next) => {
     try {
+      if (!drawnAllowed) throw new AppError(400, 'Signera med BankID.');
       const input = parse(SignInput, req.body);
-      const view = shares.publicView(req.params.token, { markViewed: false });
-      if (!view) throw new AppError(404, REASONS.not_found);
-      if (!['sent', 'viewed'].includes(view.status)) throw new AppError(409, REASONS[view.status] || 'Dokumentet kan inte signeras.');
-      const deductionType = view.document?.calc?.deductionType;
-      const customer = { ...input.customer, buyers: input.customer.buyers.filter((b) => b.name || b.personalNumber) };
-      if (view.kind === 'offert' && deductionType && deductionType !== 'none') {
-        const missing = missingDeductionDetails(customer, deductionType);
-        if (missing.length) throw new AppError(400, `Uppgifter för ${deductionType}-avdrag saknas: ${missing.join(', ')}.`);
-        customer.buyers = customer.buyers.map((b) => ({ ...b, personalNumber: formatPersonalNumber(b.personalNumber) }));
-      }
+      const { customer } = prepareSigning(req.params.token, input.customer);
       const png = Buffer.from(input.signatureImage.split(',')[1], 'base64');
       if (png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') throw new AppError(400, 'Signaturen kunde inte läsas.');
       const result = shares.decide(req.params.token, 'signed', {
@@ -200,8 +216,7 @@ export function createApp({ ai, shares = createShareStore(), mailer = null, acce
         signerName: input.signerName,
         signatureImage: input.signatureImage,
         customer,
-        ip: req.ip,
-        userAgent: String(req.get('user-agent') || '').slice(0, 300),
+        ...client(req),
       });
       if (!result.ok) throw new AppError(409, REASONS[result.reason] || 'Dokumentet kan inte signeras.');
       notifyOwner(result, `${input.signerName} har godkänt`);
@@ -209,10 +224,99 @@ export function createApp({ ai, shares = createShareStore(), mailer = null, acce
     } catch (err) { next(err); }
   });
 
+  // ---- BankID ----
+  const orders = new Map(); // orderRef → pending signing (lives only while the customer signs)
+  const ORDER_TTL = 5 * 60_000;
+  const sweep = () => { const now = Date.now(); for (const [k, o] of orders) if (now - o.startedAt > ORDER_TTL) orders.delete(k); };
+  const qrSvg = (o) => QRCode.toString(qrData(o.qrStartToken, o.qrStartSecret, Math.floor((Date.now() - o.startedAt) / 1000)),
+    { type: 'svg', margin: 1, errorCorrectionLevel: 'L' });
+  const maskPnr = (pnr) => (pnr ? `${String(pnr).slice(0, 8)}-****` : '');
+
+  function visibleText(view) {
+    const d = view.document || {};
+    const c = d.calc || {};
+    const what = view.kind === 'ata' ? `ÄTA ${d.number || ''}` : `offert ${d.number || ''}`;
+    const fmt = (n) => `${new Intl.NumberFormat('sv-SE', { maximumFractionDigits: 0 }).format(n || 0)} kr`;
+    return [
+      `Godkännande av ${what}`,
+      '',
+      `${d.company?.name || ''}`,
+      `${d.jobTitle || ''}`,
+      `Att betala: ${fmt(c.toPay)}${c.deduction ? ` efter ${c.deductionType}-avdrag` : ''}`,
+      '',
+      `Jag har läst ${view.kind === 'ata' ? 'ÄTA-dokumentet' : 'offerten'} inklusive villkor och beställer arbetet.`,
+      '',
+      `Dokument-ID: ${String(view.docHash).slice(0, 16)}`,
+    ].join('\n');
+  }
+
+  const BankIdStart = z.object({
+    accept: z.literal(true, { message: 'Du behöver godkänna villkoren.' }),
+    customer: SignInput.shape.customer,
+  });
+
+  app.post('/api/public/shares/:token/bankid/start', publicLimiter, async (req, res, next) => {
+    try {
+      if (!bankid) throw new AppError(404, 'BankID är inte aktiverat.');
+      const input = parse(BankIdStart, req.body);
+      const { view, customer } = prepareSigning(req.params.token, input.customer);
+      sweep();
+      const r = await bankid.sign({ endUserIp: req.ip, userVisibleData: visibleText(view), userNonVisibleData: view.docHash });
+      const order = { token: req.params.token, docHash: view.docHash, customer, startedAt: Date.now(), lastCollect: 0, last: null,
+        qrStartToken: r.qrStartToken, qrStartSecret: r.qrStartSecret, ...client(req) };
+      orders.set(r.orderRef, order);
+      res.json({ orderRef: r.orderRef, autoStartToken: r.autoStartToken, qr: await qrSvg(order) });
+    } catch (err) { next(err); }
+  });
+
+  app.post('/api/public/shares/:token/bankid/collect', pollLimiter, async (req, res, next) => {
+    try {
+      const { orderRef } = parse(z.object({ orderRef: z.string().min(1).max(100) }), req.body);
+      const order = orders.get(orderRef);
+      if (!bankid || !order || order.token !== req.params.token) throw new AppError(404, 'BankID-ordern finns inte längre. Försök igen.');
+      // BankID asks relying parties to collect about every 2 seconds; the QR code changes every second.
+      if (!order.last || Date.now() - order.lastCollect >= 1900) {
+        order.lastCollect = Date.now();
+        order.last = await bankid.collect(orderRef);
+      }
+      const r = order.last;
+      if (r.status === 'pending') return res.json({ status: 'pending', hintCode: r.hintCode, qr: await qrSvg(order) });
+      orders.delete(orderRef);
+      if (r.status === 'failed') return res.json({ status: 'failed', hintCode: r.hintCode });
+
+      const cd = r.completionData || {};
+      const user = cd.user || {};
+      const result = shares.decide(order.token, 'signed', {
+        method: 'BankID',
+        signerName: user.name,
+        personalNumber: user.personalNumber ? formatPersonalNumber(user.personalNumber) : '',
+        customer: order.customer,
+        bankid: { orderRef, signature: cd.signature, ocspResponse: cd.ocspResponse, bankIdIssueDate: cd.bankIdIssueDate, device: cd.device },
+        ip: order.ip, userAgent: order.userAgent,
+      });
+      if (!result.ok) throw new AppError(409, REASONS[result.reason] || 'Dokumentet kan inte signeras.');
+      notifyOwner(result, `${user.name} har godkänt med BankID`);
+      return res.json({ status: 'complete', signerName: user.name, personalNumber: maskPnr(formatPersonalNumber(user.personalNumber || '')),
+        decidedAt: result.decidedAt, docHash: result.docHash });
+    } catch (err) { next(err); }
+  });
+
+  app.post('/api/public/shares/:token/bankid/cancel', publicLimiter, async (req, res, next) => {
+    try {
+      const { orderRef } = parse(z.object({ orderRef: z.string().min(1).max(100) }), req.body);
+      const order = orders.get(orderRef);
+      if (order && order.token === req.params.token) {
+        orders.delete(orderRef);
+        await bankid?.cancel(orderRef).catch(() => {});
+      }
+      res.json({ ok: true });
+    } catch (err) { next(err); }
+  });
+
   app.post('/api/public/shares/:token/decline', publicLimiter, async (req, res, next) => {
     try {
       const { reason = '' } = parse(z.object({ reason: z.string().max(1000).optional() }), req.body);
-      const result = shares.decide(req.params.token, 'declined', { reason, ip: req.ip, userAgent: String(req.get('user-agent') || '').slice(0, 300) });
+      const result = shares.decide(req.params.token, 'declined', { reason, ...client(req) });
       if (!result.ok) throw new AppError(409, REASONS[result.reason] || 'Dokumentet kan inte besvaras.');
       notifyOwner(result, 'Kunden har avböjt');
       res.json({ ok: true, status: result.status, decidedAt: result.decidedAt });

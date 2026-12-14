@@ -271,3 +271,11 @@ body.sign-page { padding-bottom: 40px; }
 .sig-wrap .sig-hint { position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%); text-align: center; color: #b8ad9e; pointer-events: none; }
 .receipt { text-align: center; }
 .receipt .big { font-size: 3rem; }
+
+/* BankID */
+.bankid-btn { background: #193e4f; border-color: #193e4f; color: #fff; }
+.bankid-btn:hover { filter: brightness(1.1); }
+.bankid-box { text-align: center; border: 1px solid var(--line); border-radius: 12px; padding: 14px; background: #fbfaf8; display: grid; gap: 10px; justify-items: center; }
+.bankid-msg { font-weight: 600; margin: 0; }
+.bankid-qr { width: 220px; height: 220px; background: #fff; padding: 6px; border-radius: 8px; }
+.bankid-qr svg { width: 100%; height: 100%; display: block; }

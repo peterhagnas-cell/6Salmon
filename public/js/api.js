@@ -32,5 +32,8 @@ export const api = {
   // Customer side (no access code needed)
   publicShare: (token) => request(`/api/public/shares/${encodeURIComponent(token)}`, { timeoutMs: 15_000 }),
   sign: (token, body) => request(`/api/public/shares/${encodeURIComponent(token)}/sign`, { method: 'POST', body, timeoutMs: 30_000 }),
+  bankidStart: (token, body) => request(`/api/public/shares/${encodeURIComponent(token)}/bankid/start`, { method: 'POST', body, timeoutMs: 30_000 }),
+  bankidCollect: (token, orderRef) => request(`/api/public/shares/${encodeURIComponent(token)}/bankid/collect`, { method: 'POST', body: { orderRef }, timeoutMs: 20_000 }),
+  bankidCancel: (token, orderRef) => request(`/api/public/shares/${encodeURIComponent(token)}/bankid/cancel`, { method: 'POST', body: { orderRef }, timeoutMs: 10_000 }),
   decline: (token, body) => request(`/api/public/shares/${encodeURIComponent(token)}/decline`, { method: 'POST', body, timeoutMs: 30_000 }),
 };

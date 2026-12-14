@@ -21,5 +21,14 @@ services:
         value: /var/data
       - key: PUBLIC_URL
         sync: false
+      # BankID: lägg certifikaten på disken (/var/data/certs) och fyll i nedan
+      - key: BANKID_ENV
+        value: prod
+      - key: BANKID_PFX_FILE
+        sync: false
+      - key: BANKID_PFX_PASSPHRASE
+        sync: false
+      - key: BANKID_CA_FILE
+        sync: false
       - key: NODE_VERSION
         value: "22"

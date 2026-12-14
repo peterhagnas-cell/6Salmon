@@ -107,10 +107,12 @@ export function renderDocument(d) {
       ${ata.scheduleImpact ? `<div style="font-size:12px;color:${C.muted};">Påverkan på tidplan: ${esc(ata.scheduleImpact)}</div>` : ''}
     </div>` : '';
 
+  const bankidSigned = signature?.method === 'BankID';
+  const maskedPnr = signature?.personalNumber ? `${esc(String(signature.personalNumber).slice(0, 8))}-****` : '';
   const signatureBlock = signature ? `<div style="margin-top:22px;padding:12px;border:1px solid ${C.ok};border-radius:6px;font-size:12px;">
-      <div style="color:${C.ok};font-weight:700;">✔ Godkänd digitalt</div>
+      <div style="color:${C.ok};font-weight:700;">✔ ${bankidSigned ? 'Signerad med BankID' : 'Godkänd digitalt'}</div>
       ${signature.signatureImage ? `<img src="${esc(signature.signatureImage)}" alt="Signatur" style="height:60px;margin:6px 0;display:block;">` : ''}
-      ${esc(signature.signerName)} · ${fmtDateTime(signature.decidedAt)}<br>
+      ${esc(signature.signerName)}${maskedPnr ? ` (${maskedPnr})` : ''} · ${fmtDateTime(signature.decidedAt)}<br>
       <span style="color:${C.muted};">Dokument-ID ${esc(String(signature.docHash || '').slice(0, 16))}</span></div>`
     : (!isInvoice ? `<div style="margin-top:22px;font-size:12px;color:${C.muted};">Godkänns digitalt via länk eller med underskrift:<br><br>
       <span style="display:inline-block;width:46%;border-top:1px solid ${C.ink};padding-top:4px;">Kundens underskrift och namnförtydligande</span>

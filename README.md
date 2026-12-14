@@ -67,10 +67,15 @@ underlaget och exporterar det, så att företaget kan fortsätta använda Fortno
 **Digital signering (offertgodkännande)**
 - *Skicka för godkännande* skapar en unik länk. Den skickas via **SMS**, **e-post**, mobilens dela-meny eller kopieras.
   Kunden kan också signera på plats i din telefon.
-- Kunden ser offerten i mobilen och trycker **Godkänn offert** efter att ha skrivit sitt namn, **ritat sin signatur**
-  och kryssat i att villkoren är lästa. Kunden kan också avböja med ett meddelande.
-- Som bevis sparas namn, signatur, tidpunkt, IP-adress, webbläsare och ett SHA-256-kontrollvärde för exakt det
-  dokument som godkändes. Kunden får ett kvitto och kan spara en PDF.
+- Kunden ser offerten i mobilen, kryssar i att villkoren är lästa och signerar på ett av två sätt:
+  - **BankID** (när det är konfigurerat, se avsnitt 5): *Öppna BankID-appen* på samma telefon, eller en animerad
+    QR-kod för BankID på en annan enhet. I appen visas offertnummer, företag, belopp att betala och dokument-ID.
+    Namn och personnummer hämtas från BankID.
+  - **Ritad signatur:** kunden skriver sitt namn och ritar med fingret. Kan stängas av med `ALLOW_DRAWN_SIGNATURE=0`.
+  Kunden kan också avböja med ett meddelande.
+- Som bevis sparas namn, tidpunkt, IP-adress, webbläsare och ett SHA-256-kontrollvärde för exakt det dokument som
+  godkändes. Med BankID sparas även personnummer, BankID:s underskrift och OCSP-svar, och kontrollvärdet ingår i det
+  som signeras. Med ritad signatur sparas bilden. Kunden får ett kvitto och kan spara en PDF.
 - Statusen (skickad → öppnad → godkänd/avböjd) uppdateras automatiskt i appen. Med SMTP konfigurerat får företaget ett
   mejl när kunden svarar. Om offerten ändras efter utskick varnar appen och en ny version kan skickas. Den gamla länken
   återkallas då.
@@ -107,14 +112,26 @@ public/                 PWA (vanilla JS, ingen byggprocess)
 server/                 Node 22 + Express
   app.js                API: analyze, ata, shares (skicka/status/återkalla), public sign/decline, email
   lib/shares.js         SQLite (node:sqlite) för skickade dokument och signaturer, gallring
-  ai/claude.js          Claude-anrop: bilder + strukturerat JSON-svar
+  lib/bankid.js         BankID RP API v6 (mTLS, sign/collect/cancel, animerad QR) + demoklient
+  ai/claude.js          Claude-anrop: modell per uppgift, eskalering, bilder + strukturerat JSON-svar
   ai/schemas.js         Zod-scheman för kalkylförslag och ÄTA
   ai/prompts.js         systemprompter (svenska, yrkeskalkylator)
   ai/mock.js            demoläge utan API-nyckel
 ```
 
-- **AI:** `claude-opus-5-5` med *structured outputs*, så svaret alltid följer JSON-schemat. Kalkylen körs med effort
-  `high`, ÄTA med `medium`. Serverns reservmodell (`fallbacks: "default"`) tar över om modellen avböjer en förfrågan.
+- **AI:** *structured outputs*, så svaret alltid följer JSON-schemat. Modellen väljs per uppgift:
+
+  | Uppgift | Standardmodell | Effort | Miljövariabel |
+  |---|---|---|---|
+  | Kalkyl från foto | `claude-haiku-5-5` | `high` | `CLAUDE_MODEL_ANALYZE` |
+  | ÄTA | `claude-haiku-5-5` | `medium` | `CLAUDE_MODEL_ATA` |
+  | Eskalering | `claude-sonnet-5-5` | samma | `CLAUDE_MODEL_ESCALATE` (`none` stänger av) |
+
+  Om Haiku-svaret är oanvändbart görs **ett** nytt försök med eskaleringsmodellen. Oanvändbart betyder ett avböjt
+  svar, ett avbrutet svar, JSON som inte följer schemat eller en kalkyl utan både timmar och material. Nätverksfel,
+  felaktig nyckel och överbelastning (429) eskaleras inte. Kostnaden för båda anropen loggas. Sonnet 5.5 och Opus 5.5
+  skickas med serverns reservmodell (`fallbacks: "default"`). Haiku 5.5 har ingen sådan, och där sköter eskaleringen
+  det. `CLAUDE_MODEL` sätter båda uppgifterna på en gång.
 - **Data:** jobb, bilder och prislista finns i hantverkarens telefon. Bara dokument som skickas till kund lagras på
   servern (SQLite), utan interna marginaler och utan bilder. Hantverkaren når status med en hemlig ägarnyckel och kunden
   med en separat slumpad länk.
@@ -176,53 +193,80 @@ Säkerhetskopiera volymen (`byggkompis.sqlite`) regelbundet.
 **C. Fly.io / Railway:** Dockerfilen fungerar direkt. Montera en volym på `/app/data` och sätt samma miljövariabler
 som secrets.
 
+### BankID
+
+Kunden behöver inte registrera sig. Den som driver appen tecknar **ett** avtal och får ett RP-certifikat (`.p12`) som
+alla företag i appen delar. Appen pratar direkt med BankID:s RP API v6 över ömsesidig TLS. Två vägar:
+
+| Väg | Kostnad (ungefär) | Kommentar |
+|---|---|---|
+| **Egen bank** (t.ex. Nordea, SEB, Handelsbanken, Swedbank) | 500–1 500 kr/mån + ev. per signering | Kräver svenskt org.nr. Tar 1–4 veckor. |
+| **Ombud/reseller** som utfärdar RP-certifikat | ca 1–3 kr per signering, ofta utan fast avgift | Snabbare start. Fråga uttryckligen efter *RP-certifikat för BankID:s API* – leverantörer som bara erbjuder OIDC passar inte utan en annan koppling. |
+
+1. Prova utan avtal: `BANKID_DEMO=1 npm start`. En låtsasklient signerar efter ett par sekunder (inget juridiskt värde).
+2. Testa mot BankID:s testmiljö: hämta det publika testcertifikatet (`FPTestcert….p12`, lösenord `qwerty123`)
+   och CA-filen för testmiljön från developers.bankid.com, och skaffa ett test-BankID i BankID-appen.
+
+   ```bash
+   BANKID_ENV=test BANKID_PFX_FILE=./certs/FPTestcert.p12 BANKID_PFX_PASSPHRASE=qwerty123 BANKID_CA_FILE=./certs/test-ca.pem npm start
+   ```
+
+3. Skarp drift: `BANKID_ENV=prod` med certifikatet från banken eller ombudet och produktionens CA-fil. Lägg filerna på
+   servern (t.ex. på disken i `/var/data/certs`, aldrig i git) och lösenordet som secret.
+
+Utan `BANKID_PFX_FILE` och utan `BANKID_DEMO` visas bara ritad signatur. Med BankID påslaget är det förvalt, och
+kunden kan byta till ritad signatur så länge `ALLOW_DRAWN_SIGNATURE` inte är `0`. Ett påbörjat BankID-uppdrag
+sparas i serverns minne i 5 minuter, vilket är en anledning till att bara köra en instans.
+
 **Efter driftsättning:**
 - Sätt en månadsgräns för utgifter i Claude Console (*Settings → Limits*).
+- Sätt BankID-variablerna enligt ovan om du vill erbjuda BankID.
 - Sätt `SMTP_*` (t.ex. Brevo, Postmark eller företagets mejlserver) så kan länkar och fakturor skickas från servern och
   företaget få mejl när kunden godkänt. Mejl till företaget skickas till e-postadressen i företagsprofilen.
 - Kör bara en instans. SQLite-filen ska inte delas mellan flera servrar.
 
 ## 6. Kostnadsuppskattning
 
-Antaganden: Anthropics listpris för Claude Opus 5.5 är 4 USD per miljon tokens in och 20 USD per miljon tokens ut.
-Kursen antas vara 1 USD ≈ 10 kr, så kontrollera aktuell kurs. Ingen webbsökning görs längre, vilket gör varje jobb
-billigare än i förra versionen. Servern loggar den uppskattade kostnaden för varje anrop (`[analyze] … cost≈$0.18`),
-så kalkylen kan stämmas av mot verkliga siffror efter första veckan.
+Antaganden: Anthropics listpriser per miljon tokens (in/ut): Claude Haiku 5.5 0,10/0,50 USD, Claude Sonnet 5.5
+2/10 USD och Claude Opus 5.5 4/20 USD. Kursen antas vara 1 USD ≈ 10 kr, så kontrollera aktuell kurs. Servern loggar
+den uppskattade kostnaden för varje anrop (`[analyze] … cost≈$0.006`), så kalkylen kan stämmas av mot verkliga
+siffror efter första veckan.
 
-| Anrop | Vad som går åt | Kostnad per anrop |
-|---|---|---|
-| Kalkyl (3 bilder) | ~8–12 k tokens in, ~6–15 k ut (svar + tänkande) | **0,15–0,35 USD (≈ 1,5–3,5 kr)** |
-| Uppdatering efter svar på följdfrågor | som kalkyl + tidigare förslag | 0,15–0,35 USD |
-| ÄTA (1–2 bilder, effort medium) | ~3–6 k in, ~2–6 k ut | **0,05–0,15 USD (≈ 0,5–1,5 kr)** |
-| Signering, status, faktura, CSV | ingen AI | 0 |
-| **Typiskt jobb** (kalkyl + 1 uppdatering + 1 ÄTA) | | **≈ 0,35–0,85 USD (3,5–8,5 kr)** |
+| Anrop | Vad som går åt | Haiku 5.5 (standard) | Om det eskaleras till Sonnet 5.5 |
+|---|---|---|---|
+| Kalkyl (3 bilder) | ~8–12 k tokens in, ~6–15 k ut (svar + tänkande) | **0,004–0,009 USD (≈ 0,05–0,10 kr)** | + 0,08–0,17 USD (≈ 1–2 kr) |
+| Uppdatering efter följdfrågor | som kalkyl + tidigare förslag | 0,004–0,009 USD | som ovan |
+| ÄTA (1–2 bilder) | ~3–6 k in, ~2–6 k ut | **0,001–0,004 USD (≈ 0,01–0,04 kr)** | + 0,03–0,07 USD |
+| Signering, status, faktura, CSV | ingen AI | 0 | 0 |
+| **Typiskt jobb** (kalkyl + 1 uppdatering + 1 ÄTA) | | **≈ 0,01–0,02 USD (0,1–0,2 kr)** | |
 
-| Scenario | Jobb/mån | AI | Drift | **Totalt/mån** |
-|---|---|---|---|---|
-| Enmansföretag | 20 | 7–17 USD | 7 USD | **≈ 150–250 kr** |
-| Firma med 5 hantverkare | 100 | 35–85 USD | 7–10 USD | **≈ 450–950 kr** |
-| SaaS, 200 företag | 4 000 | 1 400–3 400 USD | 25–60 USD | **≈ 14 000–35 000 kr** |
+Med eskalering i ungefär vart tionde anrop (antagande – se hur ofta `escalated` syns i loggen) blir ett typiskt jobb
+**≈ 0,3–0,7 kr**. Samma jobb kostar 3,5–8,5 kr med Opus 5.5 genomgående.
 
-Övriga kostnader: domän ca 150 kr/år och SMTP 0–150 kr/mån. SMS skickas från hantverkarens egen telefon och kostar
-inget extra. Ett SMS-API (t.ex. 46elks, ca 0,5 kr/SMS) kan läggas till om utskicket ska ske från servern.
+| Scenario | Jobb/mån | AI | Drift | BankID (ombud, ~2 kr/st) | **Totalt/mån** |
+|---|---|---|---|---|---|
+| Enmansföretag | 20 | < 15 kr | 70 kr | ~60 kr | **≈ 150 kr** |
+| Firma med 5 hantverkare | 100 | 30–70 kr | 70–100 kr | ~300 kr | **≈ 400–470 kr** |
+| SaaS, 200 företag | 4 000 | 1 200–2 800 kr | 250–600 kr | 8 000–12 000 kr (eller bankavtal) | **≈ 9 500–15 500 kr** |
 
-**Prissättning som SaaS:** med 299–499 kr per användare och månad täcks AI-kostnaden (oftast under 50 kr per
-användare) med god marginal. Konkurrerande hantverkarsystem kostar ofta 300–800 kr per användare och månad.
+BankID-raden räknar med en offert och en halv ÄTA per jobb. Med eget bankavtal blir det i stället en fast månadsavgift
+som lönar sig vid större volym. Övriga kostnader: domän ca 150 kr/år och SMTP 0–150 kr/mån. SMS skickas från
+hantverkarens egen telefon och kostar inget extra. Ett SMS-API (t.ex. 46elks, ca 0,5 kr/SMS) kan läggas till.
 
-**Sänka kostnaden:** `CLAUDE_MODEL=claude-sonnet-5-5` kostar hälften per token. Testa då kvaliteten på dina vanligaste
-jobb först.
+**Prissättning som SaaS:** AI-kostnaden är nu försumbar. Det som kostar är drift och BankID. Med 299–499 kr per
+användare och månad blir marginalen god. Konkurrerande hantverkarsystem kostar ofta 300–800 kr per användare och månad.
+
+**Kvalitet före pris:** om kalkylerna från Haiku blir för grova för dina jobb, sätt `CLAUDE_MODEL_ANALYZE=claude-sonnet-5-5`
+(≈ 1–2 kr per kalkyl) och behåll Haiku för ÄTA. Prova på 10–20 riktiga jobb innan du bestämmer dig.
 
 ## 7. Nästa steg (inte byggt ännu)
 
-- **BankID-signering.** Kräver avtal med en e-legitimationsleverantör (t.ex. Criipto, Signicat, Scrive eller ZealiD,
-  ca 2–10 kr per signering plus månadsavgift). Signeringssidan är byggd så att BankID kan läggas till som ett andra
-  alternativ bredvid ritad signatur. Avtal om hantverkstjänster är formfria i Sverige, och den ritade signaturen med
-  loggning är en enkel elektronisk underskrift. BankID ger starkare bevisvärde.
+- **BankID är byggt men inte provat mot BankID:s riktiga test- eller produktionsmiljö** (bara mot en lokal server
+  som följer API:t och mot demoklienten). Gör det första gången med testcertifikatet enligt avsnitt 5.
 - **Konton och molnsynk** så att flera i företaget delar jobb och prislista (i dag ligger de i en telefon).
 - **ROT-fil till Skatteverket** (XML) och direktexport till Fortnox/Visma via deras API i stället för CSV.
 - SMS-utskick från servern, påminnelse till kund som inte svarat, och kundens kopia som PDF via mejl.
-- Grov uppskattning: 6–10 veckors utveckling för en erfaren utvecklare till en skarp, säljbar produkt med konton och
-  BankID.
+- Grov uppskattning: 5–8 veckors utveckling för en erfaren utvecklare till en skarp, säljbar produkt med konton.
 
 ## 8. Tester
 
@@ -230,11 +274,15 @@ jobb först.
 npm test
 ```
 
-45 enhets- och API-tester. De täcker:
+57 enhets- och API-tester. De täcker:
 - **Beräkningar:** spill och avrundning, prissättning med egen prislista, materialpåslag, ROT/RUT med tak och två
   köpare, fast pris, omvänd moms, öresavrundning, marginal, obligatoriska fält och CSV.
 - **Kontroller:** personnummer, samordningsnummer, org.nr och fastighetsbeteckning.
-- **Claude-integrationen** mot en låtsasklient: bildanrop, JSON-schema, avböjd förfrågan, avbrutet svar.
+- **Claude-integrationen** mot en låtsasklient: bildanrop, JSON-schema, modell per uppgift, eskalering från Haiku till
+  Sonnet vid oanvändbart svar, avböjd förfrågan eller trasig JSON, och att nätverksfel inte eskaleras.
+- **BankID:** QR-koden enligt specifikationen, och den riktiga klienten mot en lokal HTTPS-server med ömsesidig TLS och
+  egna testcertifikat. Hela API-flödet testas också: start, väntande QR, klart, avbrutet, återkallad offert mitt i
+  signeringen, dubbel signering, och att ritad signatur kan stängas av.
 - **Skicka och signera:**
   - utskick, kundvy utan marginal, signering med ROT-uppgifter och BRF;
   - avböja, återkalla, utgången länk, dubbel signering och felaktig signatur;
@@ -249,9 +297,10 @@ End-to-end-testet kör två webbläsare i Chromium: hantverkarens mobil och kund
 2. Nytt jobb med foto och mått, AI-kalkyl och svar på följdfrågor.
 3. Kalkyl med eget timpris, där summan kontrolleras mot den delade beräkningskoden.
 4. Offert som skickas som länk.
-5. Kunden öppnar länken, får fel för ogiltigt personnummer, fyller i ROT-uppgifter, ritar signatur och godkänner.
+5. Kunden öppnar länken, får fel för ogiltigt personnummer, fyller i ROT-uppgifter, byter från BankID till ritad
+   signatur och godkänner.
 6. Statusen och ROT-uppgifterna kommer tillbaka till hantverkaren och kalkylen låses.
-7. ÄTA med AI, godkänd av kunden.
+7. ÄTA med AI, som kunden godkänner med BankID (demoklienten): länken till BankID-appen och QR-koden.
 8. Faktura med ÄTA och faktisk tid, PDF och CSV-export.
 
 Testet underkänns om någon av webbläsarna loggar ett fel. Med `SCREENSHOTS=mapp` sparas skärmbilder och en PDF.

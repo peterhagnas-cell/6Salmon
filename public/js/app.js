@@ -171,7 +171,7 @@ function termsText(p, docType) {
 
 function signatureOf(obj) {
   const r = obj.response;
-  return obj.status === 'signed' && r ? { signerName: r.signerName, signatureImage: r.signatureImage, decidedAt: r.decidedAt, docHash: r.docHash } : null;
+  return obj.status === 'signed' && r ? { method: r.method, signerName: r.signerName, personalNumber: r.personalNumber, signatureImage: r.signatureImage, decidedAt: r.decidedAt, docHash: r.docHash } : null;
 }
 
 /** Document data for renderDocument. forShare strips internal data. */
@@ -775,7 +775,7 @@ function renderSettings() {
   <section class="card"><h2>Data</h2><p class="small muted">Jobb, bilder och kunduppgifter sparas i den här enheten. Bilder skickas till AI-tjänsten vid analys.
     Dokument som skickas för signering sparas på servern tills de gallras.</p>
     ${btn('Radera alla jobb och inställningar', 'wipe', { cls: 'danger' })}</section>
-  <p class="small muted" style="text-align:center">AI-modell: ${esc(state.config.model || '–')}${state.config.demo ? ' (demoläge)' : ''}</p>`;
+  <p class="small muted" style="text-align:center">${state.config.models ? `AI: kalkyl ${esc(state.config.models.analyze)} · ÄTA ${esc(state.config.models.ata)}${state.config.models.escalate ? ` · reserv ${esc(state.config.models.escalate)}` : ''}` : `AI-modell: ${esc(state.config.model || '–')}`}${state.config.demo ? ' (demoläge)' : ''}</p>`;
 }
 
 // ---------- overlay / preview ----------

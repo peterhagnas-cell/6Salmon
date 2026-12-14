@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Byggkompis – fota, planera, handla, fakturera</title>
+  <meta name="description" content="Fota rummet, berätta vad du vill göra och få inköpslista, priser i närheten, arbetssteg och offert.">
+  <meta name="theme-color" content="#1f2a33">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar no-print">
+    <a href="#/" class="brand" aria-label="Byggkompis start">
+      <img src="/icons/icon.svg" alt="" width="28" height="28">
+      <span>Byggkompis</span>
+    </a>
+    <div class="mode-switch" role="group" aria-label="Läge">
+      <button type="button" data-action="set-mode" data-mode="private" id="mode-private">Privat</button>
+      <button type="button" data-action="set-mode" data-mode="business" id="mode-business">Företag</button>
+    </div>
+  </header>
+  <div id="banner" class="banner no-print" hidden></div>
+  <main id="view" class="container" tabindex="-1"></main>
+  <nav class="bottomnav no-print" aria-label="Huvudmeny">
+    <a href="#/" data-nav="home"><span aria-hidden="true">🏠</span>Projekt</a>
+    <a href="#/new" data-nav="new" class="primary"><span aria-hidden="true">📷</span>Nytt jobb</a>
+    <a href="#/settings" data-nav="settings"><span aria-hidden="true">⚙️</span>Inställningar</a>
+  </nav>
+  <div id="overlay" class="overlay" hidden></div>
+  <div id="toast" class="toast no-print" role="status" aria-live="polite" hidden></div>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

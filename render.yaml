@@ -5,12 +5,21 @@ services:
     runtime: node
     plan: starter
     buildCommand: npm ci --omit=dev
-    startCommand: node server/index.js
+    startCommand: node --disable-warning=ExperimentalWarning server/index.js
     healthCheckPath: /api/health
+    # Offers and signatures sent to customers are stored in SQLite on this disk.
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: ANTHROPIC_API_KEY
         sync: false
       - key: APP_ACCESS_CODE
         generateValue: true
+      - key: DATA_DIR
+        value: /var/data
+      - key: PUBLIC_URL
+        sync: false
       - key: NODE_VERSION
         value: "22"

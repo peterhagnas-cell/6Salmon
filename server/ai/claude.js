@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
-import { PlanSchema, PriceReportSchema } from './schemas.js';
-import { ANALYZE_SYSTEM, PRICE_SYSTEM, analyzeUserText } from './prompts.js';
+import { PlanSchema, AtaSchema } from './schemas.js';
+import { ANALYZE_SYSTEM, ATA_SYSTEM, analyzeUserText, ataUserText } from './prompts.js';
 import { emptyUsage, addUsage, estimateCostUSD } from '../lib/cost.js';
 import { AppError } from '../lib/errors.js';
 
@@ -10,9 +10,9 @@ export const DEFAULT_MODEL = 'claude-opus-5-5';
 // suitable fallback model inside the same call.
 const BETAS = ['server-side-fallback-2026-07-01'];
 
-// Plain JSON schema (no helper functions) so it serialises cleanly on the beta endpoint.
+// Plain JSON schemas (no helper functions) so they serialise cleanly on the beta endpoint.
 const PLAN_FORMAT = { type: 'json_schema', schema: zodOutputFormat(PlanSchema).schema };
-const PRICE_TOOL_SCHEMA = zodOutputFormat(PriceReportSchema).schema;
+const ATA_FORMAT = { type: 'json_schema', schema: zodOutputFormat(AtaSchema).schema };
 
 function textOf(message) {
   return message.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
@@ -39,100 +39,54 @@ function wrapApiError(err) {
   return err;
 }
 
+function imageBlocks(images = []) {
+  const content = [];
+  images.forEach((img, i) => {
+    content.push({ type: 'text', text: `Bild ${i + 1}${img.caption ? ` – ${img.caption}` : ''}:` });
+    content.push({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.data } });
+  });
+  return content;
+}
+
 export function createClaudeAI({ client = new Anthropic(), model = DEFAULT_MODEL, logger = console } = {}) {
-  const system = (text) => [{ type: 'text', text, cache_control: { type: 'ephemeral' } }];
-
-  async function analyze(input) {
-    const content = [];
-    input.images.forEach((img, i) => {
-      content.push({ type: 'text', text: `Bild ${i + 1}${img.caption ? ` – ${img.caption}` : ''}:` });
-      content.push({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.data } });
-    });
-    content.push({ type: 'text', text: analyzeUserText(input) });
-
+  async function structured({ label, systemText, content, format, schema, effort }) {
     try {
       const message = await client.beta.messages.create({
         model,
         max_tokens: 16000,
         betas: BETAS,
         fallbacks: 'default',
-        system: system(ANALYZE_SYSTEM),
-        output_config: { effort: 'high', format: PLAN_FORMAT },
+        system: [{ type: 'text', text: systemText, cache_control: { type: 'ephemeral' } }],
+        output_config: { effort, format },
         messages: [{ role: 'user', content }],
       });
       checkStop(message);
-      let plan;
+      let data;
       try {
-        plan = PlanSchema.parse(JSON.parse(textOf(message)));
+        data = schema.parse(JSON.parse(textOf(message)));
       } catch {
         throw new AppError(502, 'AI-svaret kunde inte tolkas. Försök igen.');
       }
       const usage = addUsage(emptyUsage(), message.usage);
       const costUSD = estimateCostUSD(model, usage);
-      logger.info?.(`[analyze] model=${message.model} images=${input.images.length} cost≈$${costUSD}`);
-      return { plan, usage, costUSD, model: message.model };
+      logger.info?.(`[${label}] model=${message.model} in=${usage.input_tokens} out=${usage.output_tokens} cost≈$${costUSD}`);
+      return { data, usage, costUSD, model: message.model };
     } catch (err) {
       throw wrapApiError(err);
     }
   }
 
-  async function findPrices({ items, location }) {
-    const tools = [
-      {
-        type: 'web_search_20260318',
-        name: 'web_search',
-        max_uses: 8,
-        user_location: { type: 'approximate', city: location, country: 'SE', timezone: 'Europe/Stockholm' },
-      },
-      {
-        name: 'report_prices',
-        description: 'Rapportera butiker och priser som hittats för inköpslistan. Anropas en gång när sökningen är klar.',
-        strict: true,
-        input_schema: PRICE_TOOL_SCHEMA,
-      },
-    ];
-    const list = items.map((it) => `- id=${it.id}: ${it.name}${it.spec ? ` (${it.spec})` : ''}; behov: ${it.purchase_label || ''}; sökord: ${it.search_term || it.name}`).join('\n');
-    const messages = [{ role: 'user', content: `Ort: ${location}\n\nInköpslista:\n${list}` }];
-    const usage = emptyUsage();
-    let container;
-
-    try {
-      for (let turn = 0; turn < 6; turn += 1) {
-        const message = await client.beta.messages.create({
-          model,
-          max_tokens: 16000,
-          betas: BETAS,
-          fallbacks: 'default',
-          system: system(PRICE_SYSTEM),
-          output_config: { effort: 'medium' },
-          tools,
-          tool_choice: { type: 'auto' },
-          messages,
-          ...(container ? { container } : {}),
-        });
-        addUsage(usage, message.usage);
-        if (message.container?.id) container = message.container.id;
-        if (message.stop_reason === 'refusal') checkStop(message);
-
-        const call = message.content.find((b) => b.type === 'tool_use' && b.name === 'report_prices');
-        if (call) {
-          const parsed = PriceReportSchema.safeParse(call.input);
-          if (!parsed.success) throw new AppError(502, 'Prisrapporten från AI:n var ofullständig. Försök igen.');
-          const costUSD = estimateCostUSD(model, usage);
-          logger.info?.(`[prices] model=${message.model} searches=${usage.web_search_requests} cost≈$${costUSD}`);
-          return { report: parsed.data, usage, costUSD, model: message.model };
-        }
-        if (message.stop_reason === 'max_tokens') checkStop(message);
-        // Keep the assistant turn unchanged (server tool blocks must be echoed back).
-        messages.push({ role: 'assistant', content: message.content });
-        if (message.stop_reason === 'pause_turn') continue;
-        messages.push({ role: 'user', content: 'Anropa report_prices nu med det du har hittat.' });
-      }
-      throw new AppError(502, 'Prissökningen blev inte klar. Försök igen med färre rader.');
-    } catch (err) {
-      throw wrapApiError(err);
-    }
+  async function analyze(input) {
+    const content = [...imageBlocks(input.images), { type: 'text', text: analyzeUserText(input) }];
+    const r = await structured({ label: 'analyze', systemText: ANALYZE_SYSTEM, content, format: PLAN_FORMAT, schema: PlanSchema, effort: 'high' });
+    return { plan: r.data, usage: r.usage, costUSD: r.costUSD, model: r.model };
   }
 
-  return { analyze, findPrices, demo: false, model };
+  async function ata(input) {
+    const content = [...imageBlocks(input.images), { type: 'text', text: ataUserText(input) }];
+    const r = await structured({ label: 'ata', systemText: ATA_SYSTEM, content, format: ATA_FORMAT, schema: AtaSchema, effort: 'medium' });
+    return { ata: r.data, usage: r.usage, costUSD: r.costUSD, model: r.model };
+  }
+
+  return { analyze, ata, demo: false, model };
 }

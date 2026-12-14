@@ -1,9 +1,9 @@
 import { loadSettings } from './store.js';
 
-async function request(path, { method = 'GET', body, timeoutMs = 240_000 } = {}) {
+async function request(path, { method = 'GET', body, timeoutMs = 240_000, headers: extra = {} } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  const headers = { 'content-type': 'application/json' };
+  const headers = { 'content-type': 'application/json', ...extra };
   const code = loadSettings().accessCode;
   if (code) headers['x-access-code'] = code;
   let res;
@@ -24,6 +24,13 @@ async function request(path, { method = 'GET', body, timeoutMs = 240_000 } = {})
 export const api = {
   config: () => request('/api/config', { timeoutMs: 10_000 }),
   analyze: (body) => request('/api/analyze', { method: 'POST', body }),
-  prices: (body) => request('/api/prices', { method: 'POST', body, timeoutMs: 300_000 }),
+  ata: (body) => request('/api/ata', { method: 'POST', body, timeoutMs: 120_000 }),
+  share: (body) => request('/api/shares', { method: 'POST', body, timeoutMs: 30_000 }),
+  shareStatus: (id, ownerKey) => request(`/api/shares/${encodeURIComponent(id)}`, { headers: { 'x-owner-key': ownerKey }, timeoutMs: 15_000 }),
+  withdraw: (id, ownerKey) => request(`/api/shares/${encodeURIComponent(id)}/withdraw`, { method: 'POST', body: {}, headers: { 'x-owner-key': ownerKey }, timeoutMs: 15_000 }),
   email: (body) => request('/api/email', { method: 'POST', body, timeoutMs: 30_000 }),
+  // Customer side (no access code needed)
+  publicShare: (token) => request(`/api/public/shares/${encodeURIComponent(token)}`, { timeoutMs: 15_000 }),
+  sign: (token, body) => request(`/api/public/shares/${encodeURIComponent(token)}/sign`, { method: 'POST', body, timeoutMs: 30_000 }),
+  decline: (token, body) => request(`/api/public/shares/${encodeURIComponent(token)}/decline`, { method: 'POST', body, timeoutMs: 30_000 }),
 };

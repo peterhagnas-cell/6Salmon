@@ -5,8 +5,8 @@
   "main": "index.js",
   "scripts": {
     "test": "node --test \"test/unit/**/*.test.js\"",
-    "start": "node server/index.js",
-    "dev": "node --watch server/index.js",
+    "start": "node --disable-warning=ExperimentalWarning server/index.js",
+    "dev": "node --disable-warning=ExperimentalWarning --watch server/index.js",
     "test:e2e": "node --test test/e2e/run.js"
   },
   "repository": {
@@ -28,6 +28,6 @@
   },
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   }
 }

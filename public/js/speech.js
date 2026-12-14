@@ -6,7 +6,7 @@ const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 export const speechSupported = Boolean(Recognition);
 
 /**
- * Start dictation into a textarea. Returns a stop function.
+ * Start dictation into any textarea/input. Returns a stop function.
  * @param {HTMLTextAreaElement} textarea
  * @param {{onEnd?:Function, onError?:Function}} handlers
  */

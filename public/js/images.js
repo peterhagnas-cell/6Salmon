@@ -39,3 +39,16 @@ export async function prepareImage(file) {
   bmp.close?.();
   return { data: full.split(',')[1], mediaType: 'image/jpeg', thumb };
 }
+
+/** Company logo: max 600 × 200 px PNG (keeps transparency), as a data URL. */
+export async function prepareLogo(file) {
+  if (!file.type.startsWith('image/')) throw new Error('Filen är ingen bild.');
+  const bmp = await loadBitmap(file);
+  const scale = Math.min(1, 600 / bmp.width, 200 / bmp.height);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bmp.width * scale));
+  canvas.height = Math.max(1, Math.round(bmp.height * scale));
+  canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+  bmp.close?.();
+  return canvas.toDataURL('image/png');
+}

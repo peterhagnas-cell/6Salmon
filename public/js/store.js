@@ -1,22 +1,39 @@
 // Local persistence: settings in localStorage, projects (with photos) in IndexedDB.
-// Nothing is stored on the server.
+// Only documents sent for signing are stored on the server.
 
-const SETTINGS_KEY = 'byggkompis.settings.v1';
+const SETTINGS_KEY = 'byggkompis.settings.v2';
 
 export const DEFAULT_SETTINGS = Object.freeze({
-  mode: 'private',
-  includeTools: true,
-  location: '',
   accessCode: '',
   company: {
-    name: '', orgNumber: '', vatNumber: '', fSkatt: true, address: '', phone: '', email: '',
-    bankgiro: '', plusgiro: '', iban: '', website: '',
+    name: '', orgNumber: '', vatNumber: '', fSkatt: false, address: '', phone: '', email: '', website: '',
+    bankgiro: '', plusgiro: '', swish: '', iban: '', logo: '',
   },
-  defaults: {
-    hourlyRate: 550, materialMarkupPercent: 15, internalHourlyCost: 0,
-    paymentDays: 30, validDays: 30, lateInterest: 'Dröjsmålsränta enligt räntelagen.',
+  // Example prices – every company replaces them with its own.
+  priceList: {
+    laborRates: [{ name: 'Målare', price: 595 }, { name: 'Snickare', price: 650 }],
+    fees: [
+      { name: 'Framkörningsavgift', price: 450, unit: 'st', auto: true },
+      { name: 'Bortforsling och miljöavgift', price: 950, unit: 'st', auto: false },
+    ],
+    rentals: [
+      { name: 'Byggställning', price: 450, unit: 'dag' },
+      { name: 'Golvslipmaskin', price: 890, unit: 'dag' },
+      { name: 'Skylift', price: 2400, unit: 'dag' },
+    ],
+    materials: [],
+    materialMarkupPercent: 15,
+  },
+  internalHourlyCost: 0,
+  terms: {
+    offerValidDays: 30,
+    paymentDays: 30,
+    consumer: 'För uppdraget gäller Hantverkarformuläret 17 (konsument). Arbete utöver offerten utförs som ÄTA efter kundens godkännande och debiteras enligt gällande prislista. ROT/RUT-avdraget är preliminärt och förutsätter att Skatteverket godkänner ansökan.',
+    business: 'För uppdraget gäller AB 04 i tillämpliga delar. Arbete utöver offerten utförs som ÄTA efter beställarens godkännande och debiteras enligt gällande prislista.',
+    payment: 'Betalning inom angivet antal dagar. Vid försenad betalning debiteras dröjsmålsränta enligt räntelagen.',
   },
   nextNumbers: { offert: 1001, faktura: 1001 },
+  priceListConfirmed: false,
 });
 
 function merge(base, extra) {

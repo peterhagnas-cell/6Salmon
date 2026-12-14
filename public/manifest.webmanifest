@@ -1,7 +1,7 @@
 {
   "name": "Byggkompis",
   "short_name": "Byggkompis",
-  "description": "Fota rummet – få inköpslista, priser, arbetssteg och offert.",
+  "description": "Kalkyl, offert med digital signering, ÄTA och fakturaunderlag för hantverkare.",
   "lang": "sv",
   "start_url": "/",
   "scope": "/",

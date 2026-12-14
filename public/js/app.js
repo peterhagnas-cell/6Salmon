@@ -1,10 +1,13 @@
+// Byggkompis – kalkyl, offert, ÄTA och fakturaunderlag för hantverksföretag.
 import { api } from './api.js';
 import { loadSettings, saveSettings, projects, newId } from './store.js';
-import { prepareImage } from './images.js';
+import { prepareImage, prepareLogo } from './images.js';
 import { speechSupported, startDictation } from './speech.js';
-import { renderDocument, renderDocumentText, esc } from './document.js';
-import { computePurchase, roomAreas, formatNumber } from '../shared/quantities.js';
-import { calculateQuote, validateDocument, kr, TAX_RULES } from '../shared/invoice.js';
+import { renderDocument, shareMessage, invoiceText, esc, fmtDate } from './document.js';
+import { roomAreas, formatNumber } from '../shared/quantities.js';
+import { calculateDocument, validateDocument, missingDeductionDetails, priceLine, toCsv, kr, LINE_KINDS } from '../shared/invoice.js';
+import { linesFromPlan, priceListForAI } from '../shared/pricing.js';
+import { validOrgNumber, validPersonalNumber } from '../shared/validate.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const view = $('#view');
@@ -13,19 +16,27 @@ const state = {
   settings: loadSettings(),
   config: { demo: false, emailEnabled: false, accessCodeRequired: false },
   project: null,
-  tab: 'overview',
+  route: { name: 'home' },
   busy: {},
   draft: newDraft(),
   stopDictation: null,
+  pollTimer: null,
 };
 
 function newDraft() {
-  const s = loadSettings();
-  return { images: [], description: '', includeTools: s.includeTools, location: s.location,
+  return { images: [], description: '', customerName: '', workAddress: '',
     measurements: { length: '', width: '', height: '', doors: '', windows: '' }, extraMeasures: '' };
 }
 
-// ---------- helpers ----------
+// ---------- small helpers ----------
+const today = () => new Date().toLocaleDateString('sv-SE');
+const addDays = (iso, days) => {
+  const d = new Date(`${iso}T12:00:00`); d.setDate(d.getDate() + Number(days || 0)); return d.toLocaleDateString('sv-SE');
+};
+// Numbers in inputs are shown with Swedish decimal comma.
+const numVal = (v) => (v === '' || v === null || v === undefined ? '' : String(v).replace('.', ','));
+const btn = (label, action, { cls = '', busy = false, attrs = '' } = {}) => `<button type="button" class="btn ${cls}" data-action="${action}" ${busy ? 'disabled' : ''} ${attrs}>${busy ? '<span class="spinner" aria-hidden="true"></span>' : ''}${label}</button>`;
+
 function toast(msg, type = '') {
   const t = $('#toast');
   t.textContent = msg;
@@ -44,45 +55,183 @@ function setPath(obj, path, value) {
   }
   o[keys.at(-1)] = value;
 }
-function getPath(obj, path) {
-  return path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
-}
+const getPath = (obj, path) => path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
+
 function readInput(el) {
   if (el.type === 'checkbox') return el.checked;
-  if (el.dataset.type === 'number') return el.value === '' ? '' : Number(el.value.replace(',', '.'));
+  if (el.dataset.type === 'number') {
+    if (el.value.trim() === '') return '';
+    const n = Number(el.value.replace(/\s/g, '').replace(',', '.'));
+    return Number.isFinite(n) ? n : '';
+  }
   return el.value;
 }
-const isBusiness = () => state.settings.mode === 'business';
-const today = () => new Date().toISOString().slice(0, 10);
-const addDays = (iso, days) => {
-  const d = new Date(`${iso}T12:00:00`); d.setDate(d.getDate() + Number(days || 0)); return d.toISOString().slice(0, 10);
-};
-const btn = (label, action, { cls = '', busy = false, attrs = '' } = {}) => `<button type="button" class="btn ${cls}" data-action="${action}" ${busy ? 'disabled' : ''} ${attrs}>${busy ? '<span class="spinner" aria-hidden="true"></span>' : ''}${label}</button>`;
+
+// Simple string hash (FNV-1a) to notice when a sent document has changed.
+function fingerprint(obj) {
+  const s = JSON.stringify(obj);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i += 1) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(16);
+}
 
 let saveTimer;
 function saveProjectSoon() {
   clearTimeout(saveTimer);
   const p = state.project;
-  saveTimer = setTimeout(() => p && projects.save(p), 400);
+  saveTimer = setTimeout(() => p && projects.save(p), 300);
 }
-function saveSettingsNow() { saveSettings(state.settings); }
+const saveSettingsNow = () => saveSettings(state.settings);
+
+const STATUS = {
+  draft: ['Utkast', ''],
+  sent: ['Skickad – väntar på kund', 'accent'],
+  viewed: ['Öppnad av kunden', 'accent'],
+  signed: ['Godkänd', 'ok'],
+  declined: ['Avböjd', 'warn'],
+  withdrawn: ['Återkallad', ''],
+  expired: ['Utgången', 'warn'],
+};
+const statusPill = (s) => `<span class="pill ${STATUS[s]?.[1] || ''}">${STATUS[s]?.[0] || esc(s)}</span>`;
+const isOpen = (s) => s === 'sent' || s === 'viewed';
+
+// ---------- project model & calculations ----------
+function newProject({ images, description, measurements, plan }) {
+  const s = state.settings;
+  const number = String(s.nextNumbers.offert);
+  s.nextNumbers.offert = Number(s.nextNumbers.offert) + 1;
+  saveSettingsNow();
+  return {
+    id: newId(), createdAt: Date.now(), description, images, measurements, plan, answers: [], pendingAnswers: {},
+    customer: {
+      type: 'private', name: state.draft.customerName, email: '', phone: '', address: '', workAddress: state.draft.workAddress,
+      vatNumber: '', buyers: [{ name: '', personalNumber: '' }], propertyType: 'house', propertyId: '', brfOrgNumber: '', apartmentNumber: '',
+    },
+    calc: {
+      lines: linesFromPlan(plan, s.priceList), edited: false, pricingMode: 'itemized', fixedPriceExVat: '', fixedLaborSharePercent: 70, fixedHours: '',
+      materialMarkupPercent: s.priceList.materialMarkupPercent, deduction: plan.deduction === 'Inget' ? 'none' : plan.deduction,
+      buyerCount: 1, deductionSpaceLeft: '', reverseCharge: false,
+    },
+    offer: {
+      number, date: today(), display: 'specified', scopeText: (plan.scope_of_work || []).join('\n'),
+      reservationsText: (plan.reservations || []).join('\n'), notes: '', status: 'draft', share: null, response: null,
+    },
+    atas: [],
+    invoice: null,
+  };
+}
+
+const deductionOf = (p) => (p.customer.type === 'company' ? 'none' : p.calc.deduction || 'none');
+const reverseOf = (p) => p.customer.type === 'company' && Boolean(p.calc.reverseCharge);
+const textLines = (s) => String(s || '').split('\n').map((x) => x.trim()).filter(Boolean);
+
+function baseSection(p, { laborOverrides } = {}) {
+  const c = p.calc;
+  let lines = c.lines;
+  if (laborOverrides) {
+    lines = lines.map((l) => (l.kind === 'labor' && laborOverrides[l.id] !== undefined && laborOverrides[l.id] !== ''
+      ? { ...l, quantity: laborOverrides[l.id] } : l));
+  }
+  const fixed = c.pricingMode === 'fixed'
+    ? { priceExVat: c.fixedPriceExVat, laborSharePercent: c.fixedLaborSharePercent, hours: c.fixedHours } : null;
+  return { title: p.atas.some((a) => a.status === 'signed') ? `Enligt offert ${p.offer.number}` : (p.plan?.job_title || 'Arbete'), lines, fixed };
+}
+
+function calcFor(p, sections, buyers) {
+  return calculateDocument({
+    sections,
+    materialMarkupPercent: p.calc.materialMarkupPercent,
+    deduction: deductionOf(p),
+    buyers: buyers ?? p.calc.buyerCount,
+    deductionSpaceLeft: p.calc.deductionSpaceLeft,
+    reverseCharge: reverseOf(p),
+    internalHourlyCost: state.settings.internalHourlyCost,
+  });
+}
+
+const offerCalc = (p) => calcFor(p, [baseSection(p)]);
+const ataCalc = (p, a) => calcFor(p, [{ title: `ÄTA ${a.number}: ${a.title || 'Tillägg'}`, lines: a.lines }]);
+const approvedAtas = (p) => p.atas.filter((a) => a.status === 'signed');
+function invoiceCalc(p) {
+  const buyers = (p.customer.buyers || []).filter((b) => b.name || b.personalNumber).length || p.calc.buyerCount;
+  return calcFor(p, [
+    baseSection(p, { laborOverrides: p.invoice?.laborOverrides || {} }),
+    ...approvedAtas(p).map((a) => ({ title: `ÄTA ${a.number}: ${a.title || 'Tillägg'}`, lines: a.lines })),
+  ], buyers);
+}
+
+function termsText(p, docType) {
+  const t = state.settings.terms;
+  const base = p.customer.type === 'company' ? t.business : t.consumer;
+  const pay = `${t.payment} Betalningsvillkor: ${t.paymentDays} dagar netto.`;
+  if (docType === 'offert') return `Offerten gäller i ${t.offerValidDays} dagar från offertdatum. ${base}\n${pay}`;
+  if (docType === 'ata') return `ÄTA-arbetet utförs enligt samma villkor som huvudavtalet (offert ${p.offer.number}). ${base}`;
+  return pay;
+}
+
+function signatureOf(obj) {
+  const r = obj.response;
+  return obj.status === 'signed' && r ? { signerName: r.signerName, signatureImage: r.signatureImage, decidedAt: r.decidedAt, docHash: r.docHash } : null;
+}
+
+/** Document data for renderDocument. forShare strips internal data. */
+function docData(p, docType, ata = null) {
+  const company = state.settings.company;
+  const customer = { ...p.customer };
+  if (docType === 'offert') {
+    return {
+      docType, number: p.offer.number, date: p.offer.date, dueDate: addDays(p.offer.date, state.settings.terms.offerValidDays),
+      company, customer, calc: offerCalc(p), display: p.offer.display, jobTitle: p.plan?.job_title || '',
+      scope: textLines(p.offer.scopeText), reservations: textLines(p.offer.reservationsText), notes: p.offer.notes,
+      terms: termsText(p, 'offert'), signature: signatureOf(p.offer),
+    };
+  }
+  if (docType === 'ata') {
+    return {
+      docType, number: ata.number, date: ata.date || today(), company, customer, calc: ataCalc(p, ata), display: 'specified',
+      jobTitle: p.plan?.job_title || '', parentNumber: `Offert ${p.offer.number}`,
+      ata: { type: ata.type, title: ata.title, description: ata.description, scheduleImpact: ata.scheduleImpact },
+      terms: termsText(p, 'ata'), signature: signatureOf(ata),
+    };
+  }
+  const inv = p.invoice || {};
+  return {
+    docType: 'faktura', number: inv.number, date: inv.date, dueDate: addDays(inv.date, state.settings.terms.paymentDays),
+    company, customer, calc: invoiceCalc(p), display: inv.display || 'specified', jobTitle: p.plan?.job_title || '',
+    notes: inv.notes, terms: termsText(p, 'faktura'),
+  };
+}
+
+function shareDocument(d) {
+  const { signature, ...rest } = d;
+  const calc = { ...rest.calc };
+  delete calc.margin;
+  const customer = { name: d.customer.name, address: d.customer.address, workAddress: d.customer.workAddress,
+    email: d.customer.email, vatNumber: d.customer.vatNumber, type: d.customer.type };
+  return { ...rest, calc, customer };
+}
+
+function projectStatus(p) {
+  if (p.invoice?.invoicedAt) return ['Fakturerad', 'ok'];
+  if (p.invoice) return ['Fakturaunderlag', 'accent'];
+  const s = p.offer?.status || 'draft';
+  return [STATUS[s][0].replace(' – väntar på kund', ''), STATUS[s][1]];
+}
 
 // ---------- routing ----------
 function parseRoute() {
-  const h = location.hash.replace(/^#/, '') || '/';
-  const parts = h.split('/').filter(Boolean);
+  const parts = (location.hash.replace(/^#/, '') || '/').split('/').filter(Boolean);
   if (parts[0] === 'new') return { name: 'new' };
   if (parts[0] === 'settings') return { name: 'settings' };
-  if (parts[0] === 'p' && parts[1]) return { name: 'project', id: parts[1], tab: parts[2] };
+  if (parts[0] === 'p' && parts[1]) return { name: 'project', id: parts[1], tab: parts[2] || 'overview', sub: parts[3] };
   return { name: 'home' };
 }
 
 async function render() {
   const route = parseRoute();
+  state.route = route;
   document.querySelectorAll('.bottomnav a').forEach((a) => a.classList.toggle('active', a.dataset.nav === route.name));
-  $('#mode-private').setAttribute('aria-pressed', String(!isBusiness()));
-  $('#mode-business').setAttribute('aria-pressed', String(isBusiness()));
-  if (state.stopDictation && route.name !== 'new') { state.stopDictation(); state.stopDictation = null; }
+  if (state.stopDictation) { state.stopDictation(); state.stopDictation = null; }
 
   if (route.name === 'home') view.innerHTML = await renderHome();
   else if (route.name === 'new') view.innerHTML = renderNew();
@@ -91,58 +240,73 @@ async function render() {
     if (!state.project || state.project.id !== route.id) {
       state.project = await projects.get(route.id);
       if (!state.project) { location.hash = '#/'; return; }
+      refreshShares({ quiet: true });
     }
-    state.tab = route.tab || 'overview';
-    if (state.tab === 'quote' && !isBusiness()) state.tab = 'overview';
-    view.innerHTML = renderProject(state.project);
-    if (state.tab === 'quote') updateQuoteSummary();
+    view.innerHTML = renderProject(state.project, route);
   }
+  schedulePolling();
 }
 
-// ---------- views: home ----------
+// ---------- home ----------
+function setupChecklist() {
+  const s = state.settings;
+  const c = s.company;
+  const items = [
+    [Boolean(c.name && c.orgNumber && c.address), 'Företagsnamn, org.nr och adress'],
+    [Boolean(c.fSkatt), 'F-skatt'],
+    [Boolean(c.bankgiro || c.plusgiro || c.swish || c.iban), 'Bankgiro, plusgiro, Swish eller IBAN'],
+    [Boolean(s.priceListConfirmed), 'Egna timpriser, avgifter och materialpåslag'],
+  ];
+  if (items.every(([ok]) => ok)) return '';
+  return `<section class="card setup"><h2>Kom igång</h2>
+    <p class="small muted">Fyll i dina uppgifter en gång, så hamnar de automatiskt på varje offert och faktura och AI:n räknar med dina priser.</p>
+    <ul class="checklist">${items.map(([ok, label]) => `<li class="${ok ? 'ok' : ''}">${ok ? '✔' : '○'} ${label}</li>`).join('')}</ul>
+    <a class="btn dark block" href="#/settings">Gå till Inställningar</a></section>`;
+}
+
 async function renderHome() {
   const list = await projects.list();
-  const intro = `<div class="card">
-    <h1>Fota. Beskriv. Fixa.</h1>
-    <p class="muted">Ta några bilder på rummet och berätta vad du vill göra. Byggkompis tar fram inköpslista med spill inräknat,
-    hittar butiker och priser nära dig och visar arbetet steg för steg.${isBusiness() ? ' I företagsläget gör du offert och faktura direkt.' : ''}</p>
-    <a class="btn primary block" href="#/new">📷 Starta nytt jobb</a>
-  </div>`;
-  if (!list.length) {
-    return `${intro}<div class="empty muted"><div class="icon">🧰</div><p>Inga projekt än.</p></div>`;
-  }
-  return `${intro}<h2>Dina projekt</h2><div class="projects">${list.map((p) => {
-    const q = p.plan?.questions?.length || 0;
+  const intro = `<section class="card hero">
+    <h1>Från foto till signerad offert</h1>
+    <p class="muted">Fota jobbet och prata in vad kunden vill ha. Du får en kalkyl med dina egna timpriser och påslag,
+      en offert som kunden godkänner i mobilen, ÄTA-hantering och ett färdigt fakturaunderlag med ROT/RUT.</p>
+    <a class="btn primary block" href="#/new">📷 Nytt jobb</a>
+  </section>`;
+  if (!list.length) return `${setupChecklist()}${intro}<div class="empty muted"><div class="icon">🧰</div><p>Inga jobb än.</p></div>`;
+  return `${setupChecklist()}${intro}<h2>Jobb</h2><div class="projects">${list.map((p) => {
+    const [label, cls] = projectStatus(p);
+    const pendingAtas = (p.atas || []).filter((a) => isOpen(a.status)).length;
     const thumb = p.images?.[0]?.thumb;
+    let total = '';
+    try { total = kr(offerCalc(p).toPay, 0); } catch { /* ignore */ }
     return `<a class="card project-card" href="#/p/${p.id}">
       ${thumb ? `<img src="${thumb}" alt="">` : '<div class="ph">🏠</div>'}
-      <div class="grow"><div style="font-weight:700">${esc(p.plan?.job_title || p.description?.slice(0, 60) || 'Projekt')}</div>
-      <div class="small muted">${new Date(p.updatedAt || p.createdAt).toLocaleDateString('sv-SE')} · ${p.plan?.materials?.length || 0} material</div>
-      ${q ? `<span class="pill warn">${q} frågor att svara på</span>` : ''}${p.prices ? ' <span class="pill ok">Priser hämtade</span>' : ''}</div>
+      <div class="grow"><div style="font-weight:700">${esc(p.plan?.job_title || 'Jobb')}</div>
+      <div class="small muted">${esc(p.customer?.name || 'Kund ej angiven')} · Offert ${esc(p.offer?.number)} · ${total}</div>
+      <span class="pill ${cls}">${label}</span>${pendingAtas ? ` <span class="pill accent">${pendingAtas} ÄTA väntar</span>` : ''}</div>
     </a>`;
   }).join('')}</div>`;
 }
 
-// ---------- views: new job ----------
-const QUICK = ['Måla om väggarna', 'Måla taket', 'Lägga nytt golv', 'Tapetsera', 'Byta kakel', 'Laga hål i väggen',
-  'Byta blandare', 'Sätta upp lister', 'Bygga altan', 'Byta innerdörr'];
+// ---------- new job ----------
+const QUICK = ['Målning av rum', 'Bredspackling och målning', 'Nytt golv', 'Badrumsrenovering', 'Köksmontering',
+  'Byte av innerdörrar', 'Tapetsering', 'Fasadmålning', 'Altanbygge', 'Byte av fönster'];
 
-function photosGrid(images, { removable = true, addAction = 'pick-photos', captionPrefix = '' } = {}) {
+function photosGrid(images, { action, removeAction, caption = '' }) {
   return `<div class="photos">
     ${images.map((img, i) => `<div class="photo"><img src="${img.thumb}" alt="Bild ${i + 1}">
       ${img.caption ? `<div class="cap">${esc(img.caption)}</div>` : ''}
-      ${removable ? `<button type="button" class="remove" data-action="remove-photo" data-index="${i}" aria-label="Ta bort bild ${i + 1}">×</button>` : ''}</div>`).join('')}
-    <label class="add-photo" data-caption="${esc(captionPrefix)}"><span><strong>+</strong>Ta foto<br>eller välj</span>
-      <input class="visually-hidden" type="file" accept="image/*" multiple data-action="${addAction}" data-caption="${esc(captionPrefix)}"></label>
+      ${removeAction ? `<button type="button" class="remove" data-action="${removeAction}" data-index="${i}" aria-label="Ta bort bild ${i + 1}">×</button>` : ''}</div>`).join('')}
+    <label class="add-photo"><span><strong>+</strong>Ta foto<br>eller välj</span>
+      <input class="visually-hidden" type="file" accept="image/*" multiple data-action="${action}" data-caption="${esc(caption)}"></label>
   </div>`;
 }
 
-function measurementInputs(prefix, m) {
-  const f = (key, label, hint) => `<div class="field"><label for="${prefix}-${key}">${label}</label>
-    <input id="${prefix}-${key}" type="number" inputmode="decimal" step="0.01" min="0" data-type="number" data-bind-draft="measurements.${key}" value="${esc(m[key])}">${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
-  return `<div class="grid3">${f('length', 'Längd (m)')}${f('width', 'Bredd (m)')}${f('height', 'Takhöjd (m)')}
-    ${f('doors', 'Antal dörrar')}${f('windows', 'Antal fönster')}</div>
-    <div id="areas" class="small muted"></div>`;
+function micTextarea(id, bindAttr, value, placeholder) {
+  const rec = state.stopDictation && state.dictatingId === id;
+  return `<div class="mic"><textarea id="${id}" ${bindAttr} placeholder="${esc(placeholder)}">${esc(value)}</textarea>
+    ${speechSupported ? `<button type="button" class="btn-mic ${rec ? 'recording' : ''}" data-action="dictate" data-target="${id}" aria-label="${rec ? 'Stoppa inspelning' : 'Prata in text'}">${rec ? '■' : '🎤'}</button>` : ''}</div>
+    ${speechSupported ? '' : '<p class="hint">Tips: använd tangentbordets mikrofon för att prata in text.</p>'}`;
 }
 
 function areasText(m) {
@@ -153,523 +317,507 @@ function areasText(m) {
 
 function renderNew() {
   const d = state.draft;
-  const busy = state.busy.analyze;
-  if (busy) {
-    return `<div class="card loading"><div class="big-spinner"></div><h2>Analyserar bilderna…</h2>
-      <p class="muted" id="loading-msg">AI:n tittar på ytor, mått och skick. Det tar oftast 20–60 sekunder.</p></div>`;
+  if (state.busy.analyze) {
+    return `<div class="card loading"><div class="big-spinner"></div><h2>Räknar på jobbet…</h2>
+      <p class="muted">AI:n går igenom bilderna, mäter ytor och tar fram tidsåtgång och material med dina priser. Oftast 20–60 sekunder.</p></div>`;
   }
-  return `
-  <h1>Nytt jobb</h1>
-  <section class="card">
-    <h2>1. Fota rummet</h2>
-    <p class="small muted">Ta 2–4 bilder från olika håll. Lägg gärna en tumstock eller ett A4-papper i bild som skala.</p>
-    ${photosGrid(d.images)}
+  const f = (key, label) => `<div class="field"><label for="m-${key}">${label}</label>
+    <input id="m-${key}" type="text" inputmode="decimal" data-type="number" data-bind-draft="measurements.${key}" value="${esc(d.measurements[key])}"></div>`;
+  return `<h1>Nytt jobb</h1>
+  <section class="card"><h2>1. Fota</h2>
+    <p class="small muted">2–4 bilder från olika håll. En tumstock i bild ger bättre mått.</p>
+    ${photosGrid(d.images, { action: 'pick-photos', removeAction: 'remove-draft-photo' })}
   </section>
-  <section class="card">
-    <h2>2. Vad vill du göra?</h2>
-    <div class="mic">
-      <textarea id="desc" data-bind-draft="description" placeholder="T.ex. ”Jag vill måla om sovrummet i en ljusgrå kulör och laga hålen efter tavlorna.”">${esc(d.description)}</textarea>
-      ${speechSupported ? `<button type="button" class="btn-mic ${state.stopDictation ? 'recording' : ''}" data-action="dictate" aria-label="${state.stopDictation ? 'Stoppa inspelning' : 'Prata in beskrivning'}">${state.stopDictation ? '■' : '🎤'}</button>` : ''}
-    </div>
-    ${speechSupported ? '' : '<p class="hint">Tips: använd tangentbordets mikrofon för att prata in text.</p>'}
+  <section class="card"><h2>2. Vad ska göras?</h2>
+    ${micTextarea('desc', 'data-bind-draft="description"', d.description, 'T.ex. ”Kunden vill ha sovrummet bredspacklat och målat, ljusgrå väggar, vitt tak. Laga sprickan vid dörren.”')}
     <div class="row" style="margin-top:8px">${QUICK.map((q) => `<button type="button" class="btn small" data-action="quick" data-text="${esc(q)}">${esc(q)}</button>`).join('')}</div>
   </section>
-  <details class="card" ${d.measurements.length ? 'open' : ''}>
-    <summary>📏 Mått (valfritt – ger exaktare mängder)</summary>
-    <div>${measurementInputs('m', d.measurements)}
+  <details class="card" ${d.measurements.length ? 'open' : ''}><summary>📏 Mått (ger exaktare kalkyl)</summary>
+    <div><div class="grid3">${f('length', 'Längd (m)')}${f('width', 'Bredd (m)')}${f('height', 'Takhöjd (m)')}${f('doors', 'Antal dörrar')}${f('windows', 'Antal fönster')}</div>
+    <div id="areas" class="small muted">${areasText(d.measurements)}</div>
     <div class="field" style="margin-top:10px"><label for="extra">Övriga mått eller detaljer</label>
-      <input id="extra" type="text" data-bind-draft="extraMeasures" value="${esc(d.extraMeasures)}" placeholder="T.ex. ”nisch 1,2 × 0,6 m, fönsterbänk ska också målas”"></div></div>
+      <input id="extra" type="text" data-bind-draft="extraMeasures" value="${esc(d.extraMeasures)}" placeholder="T.ex. ”nisch 1,2 × 0,6 m, fönsterbänk ingår”"></div></div>
   </details>
-  <section class="card">
-    <h2>3. Önskemål</h2>
-    <label class="check"><input type="checkbox" data-bind-draft="includeTools" ${d.includeTools ? 'checked' : ''}> Ta med verktyg i listan (inte bara material)</label>
-    <div class="field" style="margin-top:12px"><label for="loc">Ort eller postnummer (för butiker och priser)</label>
-      <div class="row"><input id="loc" class="grow" style="flex:1" type="text" data-bind-draft="location" value="${esc(d.location)}" placeholder="T.ex. Uppsala">
-      ${btn('📍 Min position', 'geolocate-draft', { cls: 'small', busy: state.busy.geo })}</div></div>
+  <section class="card"><h2>3. Kund (valfritt)</h2>
+    <div class="grid2"><div class="field"><label for="cust">Kundens namn</label><input id="cust" type="text" data-bind-draft="customerName" value="${esc(d.customerName)}"></div>
+    <div class="field"><label for="waddr">Arbetsplats</label><input id="waddr" type="text" data-bind-draft="workAddress" value="${esc(d.workAddress)}"></div></div>
   </section>
-  ${btn('✨ Analysera och skapa plan', 'analyze', { cls: 'primary block', attrs: d.images.length ? '' : 'disabled' })}
+  ${btn('✨ Skapa kalkyl', 'analyze', { cls: 'primary block', attrs: d.images.length ? '' : 'disabled' })}
   ${d.images.length ? '' : '<p class="hint" style="text-align:center">Lägg till minst en bild för att fortsätta.</p>'}`;
 }
 
-// ---------- views: project ----------
-function tabButton(id, label, count = 0) {
-  return `<button type="button" role="tab" aria-selected="${state.tab === id}" data-action="tab" data-tab="${id}">${label}${count ? `<span class="count">${count}</span>` : ''}</button>`;
-}
+// ---------- project ----------
+const TABS = [['overview', 'Översikt'], ['calc', 'Kalkyl'], ['offer', 'Offert'], ['ata', 'ÄTA'], ['invoice', 'Faktura']];
 
-function renderProject(p) {
-  const plan = p.plan;
-  if (!plan) return '<div class="card">Projektet saknar plan.</div>';
-  const tabs = `<div class="tabs" role="tablist">
-    ${tabButton('overview', 'Översikt', plan.questions?.length || 0)}
-    ${tabButton('shopping', 'Inköpslista')}
-    ${tabButton('prices', 'Priser')}
-    ${tabButton('steps', 'Arbetssteg')}
-    ${isBusiness() ? tabButton('quote', 'Offert/Faktura') : ''}
-  </div>`;
-  const head = `<div style="margin-bottom:10px"><h1>${esc(plan.job_title)}</h1>
-    <div class="row small">
-      <span class="pill ${plan.difficulty === 'Kräver fackman' ? 'warn' : 'accent'}">${esc(plan.difficulty)}</span>
-      <span class="pill">⏱ ca ${formatNumber(isBusiness() ? plan.estimated_hours : plan.diy_hours, 1)} h${isBusiness() ? '' : ' (gör-det-själv)'}</span>
-      ${plan.deduction !== 'Inget' ? `<span class="pill ok">${esc(plan.deduction)}-avdrag möjligt</span>` : ''}
-      <span class="pill">Säkerhet: ${esc(plan.confidence)}</span>
-    </div></div>`;
-  const body = {
-    overview: renderOverview, shopping: renderShopping, prices: renderPrices, steps: renderSteps, quote: renderQuote,
-  }[state.tab](p);
+function renderProject(p, route) {
+  const tab = TABS.some(([id]) => id === route.tab) ? route.tab : 'overview';
+  const openAtas = p.atas.filter((a) => isOpen(a.status)).length;
+  const qs = p.plan?.questions?.length || 0;
+  const tabs = `<div class="tabs" role="tablist">${TABS.map(([id, label]) => {
+    const count = id === 'overview' ? qs : id === 'ata' ? openAtas : 0;
+    return `<button type="button" role="tab" aria-selected="${tab === id}" data-action="tab" data-tab="${id}">${label}${count ? `<span class="count">${count}</span>` : ''}</button>`;
+  }).join('')}</div>`;
+  const [label, cls] = projectStatus(p);
+  const head = `<div class="row" style="justify-content:space-between;margin-bottom:8px"><h1 style="margin:0">${esc(p.plan?.job_title || 'Jobb')}</h1><span class="pill ${cls}">${label}</span></div>
+    <p class="small muted" style="margin-top:-4px">${esc(p.customer.name || 'Kund ej angiven')} · Offert ${esc(p.offer.number)}</p>`;
+  const body = { overview: renderOverview, calc: renderCalc, offer: renderOffer, ata: renderAta, invoice: renderInvoice }[tab](p, route);
   return head + tabs + body;
 }
 
 function renderOverview(p) {
   const plan = p.plan;
-  const answers = p.pendingAnswers || {};
   const questions = plan.questions || [];
+  const locked = p.offer.status === 'signed';
   const qHtml = questions.map((q) => {
+    const val = p.pendingAnswers?.[q.id] ?? '';
     let input;
-    if (q.kind === 'choice' && q.options.length) {
-      input = `<div class="opts">${q.options.map((o) => `<button type="button" data-action="answer-choice" data-q="${esc(q.id)}" data-value="${esc(o)}" aria-pressed="${answers[q.id] === o}">${esc(o)}</button>`).join('')}</div>`;
+    if (q.kind === 'choice' && q.options?.length) {
+      input = `<div class="opts">${q.options.map((o) => `<button type="button" data-action="answer-choice" data-q="${q.id}" data-value="${esc(o)}" aria-pressed="${val === o}">${esc(o)}</button>`).join('')}</div>`;
     } else if (q.kind === 'photo') {
-      const n = p.images.filter((im) => im.caption === q.question).length;
-      input = `<label class="btn small"><input class="visually-hidden" type="file" accept="image/*" multiple data-action="add-project-photo" data-caption="${esc(q.question)}">📷 ${n ? `Bild tillagd (${n}) – lägg till fler` : 'Lägg till bild'}</label>`;
+      const has = p.images.some((im) => im.caption === q.question);
+      input = has ? '<span class="pill ok">Bild tillagd</span>' : `<label class="btn small">📷 Lägg till bild<input class="visually-hidden" type="file" accept="image/*" data-action="add-project-photo" data-caption="${esc(q.question)}"></label>`;
     } else {
-      input = `<input type="${q.kind === 'number' ? 'number' : 'text'}" ${q.kind === 'number' ? 'inputmode="decimal"' : ''} data-bind="pendingAnswers.${esc(q.id)}" value="${esc(answers[q.id] || '')}" placeholder="Ditt svar">`;
+      input = `<input type="text" ${q.kind === 'measurement' ? 'inputmode="decimal"' : ''} data-bind="pendingAnswers.${q.id}" value="${esc(val)}" placeholder="Svar">`;
     }
     return `<div class="question"><div style="font-weight:600">${esc(q.question)}</div><div class="why">${esc(q.why)}</div>${input}</div>`;
   }).join('');
 
   return `
-  ${questions.length ? `<section class="card"><h2>AI:n behöver veta lite mer</h2>
-    <p class="small muted">Svara på det du kan – planen och mängderna blir exaktare.</p>${qHtml}
-    <div class="field"><label for="extra-info">Något mer att lägga till?</label>
-    <input id="extra-info" type="text" data-bind="pendingAnswers._extra" value="${esc(answers._extra || '')}" placeholder="T.ex. mått du har mätt upp"></div>
-    ${btn('🔄 Uppdatera förslaget', 'refine', { cls: 'primary block', busy: state.busy.refine })}</section>` : ''}
-  <section class="card"><h2>Sammanfattning</h2><p>${esc(plan.summary)}</p>
-    ${plan.trades.length ? `<p class="small muted">Yrken: ${plan.trades.map(esc).join(', ')}</p>` : ''}
-    <h3>Det här ser AI:n på bilderna</h3><ul>${plan.observations.map((o) => `<li>${esc(o)}</li>`).join('')}</ul>
-    <h3>Mått som används</h3>
-    <table class="data"><tbody>${plan.measurements.map((m) => `<tr><td>${esc(m.label)}</td><td class="num"><strong>${formatNumber(m.value)} ${esc(m.unit)}</strong></td>
-      <td><span class="pill ${m.source === 'användarens_mått' ? 'ok' : 'warn'}">${{ användarens_mått: 'uppmätt', uppskattat_från_bild: 'uppskattat', standardantagande: 'antagande' }[m.source]}</span></td></tr>`).join('')}</tbody></table>
+  ${questions.length && !locked ? `<section class="card"><h2>Frågor för en säkrare kalkyl</h2>${qHtml}
+    <div class="field"><label for="extra-a">Något mer AI:n ska veta?</label><input id="extra-a" type="text" data-bind="pendingAnswers._extra" value="${esc(p.pendingAnswers?._extra || '')}"></div>
+    ${btn('🔄 Uppdatera kalkylen', 'refine', { cls: 'primary block', busy: state.busy.refine })}</section>` : ''}
+  <section class="card"><h2>Bedömning</h2>
+    <p>${esc(plan.summary)}</p>
+    <div class="row small"><span class="pill">${esc(plan.complexity)}</span>${(plan.trades || []).map((t) => `<span class="pill">${esc(t)}</span>`).join('')}<span class="muted">Säkerhet: ${esc(plan.confidence)}</span></div>
+    ${plan.observations?.length ? `<h3 style="margin-top:12px">Iakttagelser</h3><ul>${plan.observations.map((o) => `<li>${esc(o)}</li>`).join('')}</ul>` : ''}
+    ${plan.measurements?.length ? `<h3>Mått</h3><table class="data"><tbody>${plan.measurements.map((m) => `<tr><td>${esc(m.label)}</td><td class="num">${formatNumber(m.value)} ${esc(m.unit)}</td><td class="small muted">${esc(String(m.source).replace(/_/g, ' '))}</td></tr>`).join('')}</tbody></table>` : ''}
+    ${plan.regulations?.length ? `<div class="notice info" style="margin-top:12px"><strong>Regler och behörighet</strong><ul>${plan.regulations.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></div>` : ''}
   </section>
-  ${plan.regulations.length || plan.safety.length ? `<section class="notice">
-    ${plan.regulations.length ? `<strong>Regler och behörighet</strong><ul>${plan.regulations.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}
-    ${plan.safety.length ? `<strong>Säkerhet</strong><ul>${plan.safety.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}</section>` : ''}
-  <section class="card"><h2>Bilder</h2>${photosGrid(p.images, { removable: false, addAction: 'add-project-photo' })}
-    ${!questions.length ? `<div class="field" style="margin-top:12px"><label for="extra-info2">Ändra eller lägg till information</label>
-      <input id="extra-info2" type="text" data-bind="pendingAnswers._extra" value="${esc(answers._extra || '')}" placeholder="T.ex. ”Byt till diagonal läggning”"></div>
-      ${btn('🔄 Uppdatera förslaget', 'refine', { cls: 'block', busy: state.busy.refine })}` : ''}
-  </section>
-  <div class="row" style="justify-content:center">${btn('🗑 Ta bort projektet', 'delete-project', { cls: 'ghost danger small' })}</div>`;
+  <section class="card"><h2>Bilder</h2>${photosGrid(p.images, { action: 'add-project-photo' })}
+    ${p.newPhotos && !locked ? `<p class="small">Nya bilder tillagda. ${btn('🔄 Uppdatera kalkylen', 'refine', { cls: 'small', busy: state.busy.refine })}</p>` : ''}</section>
+  <div class="row">${btn('Kalkyl →', 'tab', { cls: 'dark grow', attrs: 'data-tab="calc"' })}${btn('Ta bort jobbet', 'delete-project', { cls: 'danger' })}</div>`;
 }
 
-function purchaseQty(m) {
-  return m.packages ?? m.purchase_quantity;
+// ---------- line editor (kalkyl and ÄTA) ----------
+function sourcePill(l) {
+  if (l.source === 'prislista') return '<span class="pill ok" title="Pris från din prislista">Din prislista</span>';
+  if (l.source === 'uppskattat') return '<span class="pill warn" title="AI:ns uppskattning – kontrollera mot ditt grossistpris">Uppskattat pris</span>';
+  if (l.source === 'saknas') return '<span class="pill warn">Pris saknas</span>';
+  return '';
 }
 
-function renderShopping(p) {
-  const plan = p.plan;
-  const bought = p.bought || {};
-  const mats = plan.materials.map((m) => `<li class="${bought[m.id] ? 'done' : ''}">
-    <div class="item-head"><input type="checkbox" style="width:22px;height:22px;accent-color:var(--accent);flex:none;margin-top:2px" data-action="toggle-bought" data-id="${esc(m.id)}" ${bought[m.id] ? 'checked' : ''} aria-label="Köpt: ${esc(m.name)}">
-      <div class="grow"><div class="title">${esc(m.name)}</div>
-      <div class="buy">${esc(m.purchase_label)}</div>
-      <div class="small muted">${esc(m.spec)}</div>
-      <div class="calc">${esc(m.calculation)} → ${formatNumber(m.net_quantity)} ${esc(m.unit)} + ${m.waste_percent} % spill = ${formatNumber(m.gross_quantity)} ${esc(m.unit)}</div>
-      <label class="net">Ändra nettobehov <input type="number" inputmode="decimal" step="0.1" min="0" data-action="edit-net" data-id="${esc(m.id)}" value="${m.net_quantity}"> ${esc(m.unit)}</label></div></div></li>`).join('');
-  const tools = plan.tools.length ? `<section class="card"><h2>Verktyg</h2><ul class="list">${plan.tools.map((t) => `<li class="${bought[t.id] ? 'done' : ''}">
-    <div class="item-head"><input type="checkbox" style="width:22px;height:22px;accent-color:var(--accent)" data-action="toggle-bought" data-id="${esc(t.id)}" ${bought[t.id] ? 'checked' : ''} aria-label="Har: ${esc(t.name)}">
-    <div class="grow"><div class="title">${esc(t.name)}</div><div class="small muted">${esc(t.purpose)}</div></div>
-    <div>${t.essential ? '' : '<span class="pill">Bra att ha</span>'} ${t.rentable ? '<span class="pill accent">Kan hyras</span>' : ''}</div></div></li>`).join('')}</ul></section>` : '';
-  return `<section class="card"><div class="row"><h2 class="grow" style="margin:0">Material</h2>
-    ${btn('🖨 Skriv ut', 'print-shopping', { cls: 'small' })}${btn('📋 Kopiera', 'copy-shopping', { cls: 'small' })}</div>
-    <p class="small muted" style="margin-top:6px">Spill är inräknat och mängderna är avrundade uppåt till hela förpackningar.</p>
-    <ul class="list">${mats}</ul></section>${tools}`;
-}
-
-function priceRows(p) {
-  const plan = p.plan;
-  const rows = [...plan.materials];
-  if (p.priceIncludeTools) rows.push(...plan.tools.map((t) => ({ ...t, unit: 'st', packages: 1, purchase_label: '1 st', spec: t.purpose })));
-  return rows;
-}
-
-function priceAnalysis(p) {
-  const report = p.prices?.report;
-  if (!report) return null;
-  const byId = Object.fromEntries(priceRows(p).map((r) => [r.id, r]));
-  const storeTotals = new Map(report.stores.map((s) => [s.name, { store: s, total: 0, found: 0 }]));
-  let cheapestTotal = 0; let covered = 0;
-  const items = report.items.filter((it) => byId[it.item_id]).map((it) => {
-    const row = byId[it.item_id];
-    const n = purchaseQty(row) || 1;
-    const offers = [...it.offers].sort((a, b) => a.price_sek - b.price_sek);
-    offers.forEach((o) => {
-      const st = storeTotals.get(o.store) || { store: { name: o.store, url: o.url }, total: 0, found: 0 };
-      if (!st.counted?.has(it.item_id)) {
-        st.total += o.price_sek * n; st.found += 1; st.counted = (st.counted || new Set()).add(it.item_id);
-      }
-      storeTotals.set(o.store, st);
-    });
-    if (offers[0]) { cheapestTotal += offers[0].price_sek * n; covered += 1; }
-    return { row, n, offers };
-  });
-  return { items, stores: [...storeTotals.values()], cheapestTotal, covered, totalRows: priceRows(p).length };
-}
-
-function renderPrices(p) {
-  const loc = p.location || state.settings.location || '';
-  const a = priceAnalysis(p);
-  const form = `<section class="card"><h2>Butiker och priser nära dig</h2>
-    <div class="field"><label for="ploc">Ort eller postnummer</label>
-      <div class="row"><input id="ploc" style="flex:1" type="text" data-bind="location" value="${esc(loc)}" placeholder="T.ex. Göteborg">
-      ${btn('📍', 'geolocate-project', { cls: 'small', busy: state.busy.geo, attrs: 'aria-label="Använd min position"' })}</div></div>
-    ${p.plan.tools.length ? `<label class="check"><input type="checkbox" data-bind="priceIncludeTools" ${p.priceIncludeTools ? 'checked' : ''}> Sök även priser på verktyg</label>` : ''}
-    <div style="margin-top:12px">${btn(p.prices ? '🔄 Sök priser igen' : '🔎 Sök priser', 'find-prices', { cls: 'primary block', busy: state.busy.prices })}</div>
-    <p class="hint">Söker på webben efter byggvaruhus och färgbutiker i området. Tar ca 30–120 sekunder.</p></section>`;
-  if (state.busy.prices) {
-    return `${form}<div class="card loading"><div class="big-spinner"></div><p>Söker butiker och jämför priser…</p></div>`;
-  }
-  if (!a) return form;
-
-  const storeRows = a.stores.filter((s) => s.found).sort((x, y) => y.found - x.found || x.total - y.total).map((s) => `<tr>
-    <td>${s.store.url ? `<a href="${esc(s.store.url)}" target="_blank" rel="noopener">${esc(s.store.name)}</a>` : esc(s.store.name)}${s.store.address ? `<div class="small muted">${esc(s.store.address)}</div>` : ''}</td>
-    <td class="num">${s.found}/${a.totalRows}</td><td class="num">${kr(s.total, 0)}</td></tr>`).join('');
-
-  const items = a.items.map(({ row, n, offers }) => `<li><div class="item-head"><div class="grow"><div class="title">${esc(row.name)}</div>
-    <div class="small muted">Behov: ${esc(row.purchase_label || '')}</div></div></div>
-    ${offers.length ? `<table class="data" style="margin-top:6px"><tbody>${offers.map((o, i) => `<tr class="${i === 0 ? 'best' : ''}">
-      <td>${esc(o.store)}<div class="small muted">${o.url ? `<a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(o.product)}</a>` : esc(o.product)}</div></td>
-      <td class="num">${kr(o.price_sek, 0)}<div class="small muted">${esc(o.price_unit)}</div></td>
-      <td class="num"><strong>${kr(o.price_sek * n, 0)}</strong><div class="small muted">× ${formatNumber(n)}</div></td></tr>`).join('')}</tbody></table>`
-    : '<p class="small muted">Inget pris hittades.</p>'}</li>`).join('');
-
-  return `${form}
-  <section class="card"><h2>Billigast totalt: ${kr(a.cheapestTotal, 0)}</h2>
-    <p class="small muted">Om du köper varje vara där den är billigast (${a.covered} av ${a.totalRows} rader hittades). Priser inkl. moms.</p>
-    <table class="data"><thead><tr><th>Butik</th><th class="num">Rader</th><th class="num">Summa</th></tr></thead><tbody>${storeRows}</tbody></table>
-  </section>
-  <section class="card"><h2>Per vara</h2><ul class="list">${items}</ul></section>
-  <p class="notice info small">${esc(p.prices.report.notes || '')} Priserna hämtades ${new Date(p.prices.fetchedAt).toLocaleString('sv-SE')} och kan ha ändrats – kontrollera i butik. Lagerstatus visas inte.</p>`;
-}
-
-function renderSteps(p) {
-  const steps = p.plan.steps;
-  const done = p.stepsDone || {};
-  const n = steps.filter((s) => done[s.step]).length;
-  const total = steps.reduce((s, x) => s + (x.duration_hours || 0), 0);
-  return `<section class="card"><div class="row"><h2 class="grow" style="margin:0">Steg för steg</h2><span class="small muted">${n}/${steps.length} klara · ca ${formatNumber(total, 1)} h</span></div>
-    <div class="progress" style="margin:10px 0"><div style="width:${steps.length ? (n / steps.length) * 100 : 0}%"></div></div>
-    <ol class="steps">${steps.map((s) => `<li class="step ${done[s.step] ? 'done' : ''}">
-      <div class="num">${done[s.step] ? '✓' : s.step}</div>
-      <div class="grow"><h3>Steg ${s.step}: ${esc(s.title)}</h3><p>${esc(s.description)}</p>
-      <div class="small muted">⏱ ca ${formatNumber(s.duration_hours, 1)} h</div>
-      ${s.tips.length ? `<ul>${s.tips.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : ''}
-      <label class="check" style="margin-top:8px"><input type="checkbox" data-action="toggle-step" data-step="${s.step}" ${done[s.step] ? 'checked' : ''}> Klart</label></div></li>`).join('')}</ol></section>
-    ${p.plan.safety.length ? `<section class="notice"><strong>Säkerhet</strong><ul>${p.plan.safety.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></section>` : ''}`;
-}
-
-// ---------- quote / invoice ----------
-function cheapestPrice(p, id) {
-  const it = p.prices?.report?.items.find((i) => i.item_id === id);
-  if (!it || !it.offers.length) return 0;
-  return Math.min(...it.offers.map((o) => o.price_sek));
-}
-
-function allocateNumber(docType) {
-  const n = state.settings.nextNumbers[docType];
-  state.settings.nextNumbers[docType] = n + 1;
-  saveSettingsNow();
-  return String(n);
-}
-
-function ensureQuote(p) {
-  if (p.quote) return p.quote;
-  const d = state.settings.defaults;
-  p.quote = {
-    docType: 'offert',
-    numbers: { offert: allocateNumber('offert') },
-    date: today(),
-    pricingMode: 'hours',
-    hours: p.plan.estimated_hours,
-    hourlyRate: d.hourlyRate,
-    fixedPriceExVat: '',
-    fixedLaborSharePercent: 70,
-    materialMarkupPercent: d.materialMarkupPercent,
-    internalHourlyCost: d.internalHourlyCost,
-    otherCostsExVat: 0,
-    deduction: p.plan.deduction === 'Inget' ? 'none' : p.plan.deduction,
-    buyers: 1,
-    deductionSpaceLeft: '',
-    customerType: 'private',
-    reverseCharge: false,
-    display: 'specified',
-    includeScope: true,
-    notes: '',
-    customer: { name: '', address: '', email: '', personalNumber: '', propertyId: '', vatNumber: '', workAddress: '' },
-    materials: p.plan.materials.map((m) => ({
-      include: true, name: m.name, quantity: purchaseQty(m), unit: m.packages != null ? 'förp' : m.unit,
-      unitCostExVat: Math.round((cheapestPrice(p, m.id) / (1 + TAX_RULES.vatRate)) * 100) / 100,
-    })),
-  };
-  saveProjectSoon();
-  return p.quote;
-}
-
-function quoteCalc(q) {
-  return calculateQuote({
-    ...q,
-    materials: q.materials.filter((m) => m.include),
-    deduction: q.customerType === 'company' ? 'none' : q.deduction,
-    reverseCharge: q.customerType === 'company' && q.reverseCharge,
-  });
-}
-
-function docData(p) {
-  const q = p.quote;
-  const calc = quoteCalc(q);
-  const docType = q.docType;
-  if (!q.numbers[docType]) { q.numbers[docType] = allocateNumber(docType); saveProjectSoon(); }
-  const d = state.settings.defaults;
-  return {
-    docType, calc, number: q.numbers[docType], date: q.date,
-    dueDate: addDays(q.date, docType === 'faktura' ? d.paymentDays : d.validDays),
-    company: state.settings.company, customer: q.customer, display: q.display,
-    jobTitle: p.plan.job_title, scope: q.includeScope ? p.plan.steps.map((s) => s.title) : [],
-    notes: q.notes, lateInterest: d.lateInterest,
-  };
-}
-
-function seg(path, value, options) {
-  return `<div class="seg" role="group">${options.map(([v, label]) => `<button type="button" data-action="seg" data-path="${path}" data-value="${v}" aria-pressed="${String(value) === String(v)}">${label}</button>`).join('')}</div>`;
-}
-
-function qField(label, path, value, { type = 'text', hint = '', attrs = '' } = {}) {
-  const id = `q-${path.replace(/\./g, '-')}`;
-  const num = type === 'number';
-  return `<div class="field"><label for="${id}">${label}</label><input id="${id}" type="${type}" ${num ? 'inputmode="decimal" step="any" data-type="number"' : ''} data-bind="${path}" value="${esc(value)}" ${attrs}>${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
-}
-
-function renderQuote(p) {
-  const q = ensureQuote(p);
-  const c = q.customer;
-  const company = state.settings.company;
-  const mats = q.materials.map((m, i) => `<li class="mat-row">
-    <label class="check" style="font-weight:500"><input type="checkbox" data-bind="quote.materials.${i}.include" ${m.include ? 'checked' : ''}> ${esc(m.name)}</label>
-    <div class="mat-inputs"><label class="small">Antal (${esc(m.unit)})<input type="number" inputmode="decimal" step="any" data-type="number" data-bind="quote.materials.${i}.quantity" value="${esc(m.quantity)}"></label>
-    <label class="small">Inköp/${esc(m.unit)} exkl. moms<input type="number" inputmode="decimal" step="any" data-type="number" data-bind="quote.materials.${i}.unitCostExVat" value="${esc(m.unitCostExVat)}"></label></div></li>`).join('');
-
-  return `
-  ${!company.name || !company.orgNumber ? '<div class="notice">Fyll i företagsuppgifter under <a href="#/settings">Inställningar</a> – de behövs på offerten och fakturan.</div>' : ''}
-  <section class="card"><h2>Dokument</h2>
-    <div class="row">${seg('quote.docType', q.docType, [['offert', 'Offert'], ['faktura', 'Faktura']])}
-    <div class="grow"></div>${qField('Datum', 'quote.date', q.date, { type: 'date' })}</div>
-  </section>
-  <section class="card"><h2>Kund</h2>
-    <div class="row" style="margin-bottom:12px">${seg('quote.customerType', q.customerType, [['private', 'Privatperson'], ['company', 'Företag']])}</div>
-    <div class="grid2">${qField('Namn', 'quote.customer.name', c.name)}${qField('E-post', 'quote.customer.email', c.email, { type: 'email' })}</div>
-    <div class="field"><label for="q-addr">Adress</label><textarea id="q-addr" style="min-height:64px" data-bind="quote.customer.address">${esc(c.address)}</textarea></div>
-    ${qField('Arbetsplatsens adress (om annan)', 'quote.customer.workAddress', c.workAddress)}
-    ${q.customerType === 'company' ? `${qField('Kundens momsreg.nr', 'quote.customer.vatNumber', c.vatNumber, { hint: 'T.ex. SE556677889901' })}
-      <label class="check"><input type="checkbox" data-bind="quote.reverseCharge" ${q.reverseCharge ? 'checked' : ''}> Omvänd byggmoms (kunden är ett byggföretag)</label>`
-    : `<div class="grid2">${qField('Personnummer (för ROT/RUT)', 'quote.customer.personalNumber', c.personalNumber, { hint: 'Sparas bara i din telefon.' })}
-      ${qField('Fastighetsbeteckning / BRF org.nr + lgh', 'quote.customer.propertyId', c.propertyId, { hint: 'Krävs för ROT.' })}</div>`}
-  </section>
-  <section class="card"><h2>Pris</h2>
-    <div class="row" style="margin-bottom:12px">${seg('quote.pricingMode', q.pricingMode, [['hours', 'Timmar × pris'], ['fixed', 'Fast totalsumma']])}</div>
-    ${q.pricingMode === 'hours' ? `<div class="grid2">${qField('Arbetade/beräknade timmar', 'quote.hours', q.hours, { type: 'number', hint: `AI:ns uppskattning: ${formatNumber(p.plan.estimated_hours, 1)} h` })}
-      ${qField('Timpris exkl. moms (kr)', 'quote.hourlyRate', q.hourlyRate, { type: 'number' })}</div>
-      <h3>Material</h3><p class="small muted">Inköpspris exkl. moms per enhet${p.prices ? ' (förifyllt med lägsta hittade pris)' : ' – sök priser under fliken Priser för att förifylla'}.</p>
-      <ul class="list">${mats}</ul>
-      <div class="grid2" style="margin-top:12px">${qField('Påslag på material (%)', 'quote.materialMarkupPercent', q.materialMarkupPercent, { type: 'number', hint: 'Din marginal på materialet.' })}
-      ${qField('Resor/övrigt exkl. moms (kr)', 'quote.otherCostsExVat', q.otherCostsExVat, { type: 'number' })}</div>`
-    : `<div class="grid2">${qField('Totalsumma exkl. moms (kr)', 'quote.fixedPriceExVat', q.fixedPriceExVat, { type: 'number' })}
-      ${qField('Andel arbete (%)', 'quote.fixedLaborSharePercent', q.fixedLaborSharePercent, { type: 'number', hint: 'Behövs för ROT/RUT – bara arbete ger avdrag.' })}</div>
-      ${qField('Beräknade timmar (för din marginal)', 'quote.hours', q.hours, { type: 'number' })}`}
-    ${qField('Din egen kostnad per timme (lön + sociala avgifter)', 'quote.internalHourlyCost', q.internalHourlyCost, { type: 'number', hint: 'Används bara för att räkna din marginal – syns aldrig för kunden.' })}
-  </section>
-  ${q.customerType === 'private' ? `<section class="card"><h2>Skatteavdrag</h2>
-    ${seg('quote.deduction', q.deduction, [['none', 'Inget'], ['ROT', `ROT ${TAX_RULES.ROT.rate * 100} %`], ['RUT', `RUT ${TAX_RULES.RUT.rate * 100} %`]])}
-    ${q.deduction !== 'none' ? `<div class="grid2" style="margin-top:12px">
-      <div class="field"><label>Antal köpare som delar avdraget</label>${seg('quote.buyers', q.buyers, [[1, '1'], [2, '2']])}</div>
-      ${qField('Kvarvarande avdragsutrymme (kr, valfritt)', 'quote.deductionSpaceLeft', q.deductionSpaceLeft, { type: 'number', hint: 'Kunden ser sitt utrymme på skatteverket.se.' })}</div>` : ''}
-    <p class="hint">Regler ${TAX_RULES.year}: ROT 30 % (max 50 000 kr/person/år), RUT 50 % (max 75 000 kr/person/år inkl. ROT). Endast arbetskostnad.</p>
-  </section>` : ''}
-  <section class="card"><h2>Utseende</h2>
-    ${seg('quote.display', q.display, [['specified', 'Specificera rader'], ['total', 'Visa bara totalsumma']])}
-    <label class="check" style="margin-top:12px"><input type="checkbox" data-bind="quote.includeScope" ${q.includeScope ? 'checked' : ''}> Ta med arbetsbeskrivning (stegen) på offerten</label>
-    <div class="field" style="margin-top:12px"><label for="q-notes">Övrig text</label><textarea id="q-notes" style="min-height:64px" data-bind="quote.notes" placeholder="T.ex. ”Priset förutsätter fri tillgång till lokalen.”">${esc(q.notes)}</textarea></div>
-  </section>
-  <section class="card" id="quote-summary"></section>
-  <div class="row">${btn('👁 Förhandsgranska', 'preview-doc', { cls: 'primary grow' })}</div>`;
-}
-
-function updateQuoteSummary() {
-  const box = $('#quote-summary');
-  const p = state.project;
-  if (!box || !p?.quote) return;
-  const d = docData(p);
-  const { calc } = d;
-  const missing = validateDocument({ docType: d.docType, company: d.company, customer: d.customer, calc });
-  const line = (l, v, cls = '') => `<div class="line ${cls}"><span>${l}</span><span>${v}</span></div>`;
-  box.innerHTML = `<h2>${d.docType === 'faktura' ? 'Faktura' : 'Offert'} nr ${esc(d.number)}</h2>
-    <div class="totals">
-      ${line('Arbete exkl. moms', kr(calc.laborExVat))}
-      ${line('Material exkl. moms', kr(calc.materialExVat))}
-      ${calc.otherExVat ? line('Övrigt exkl. moms', kr(calc.otherExVat)) : ''}
-      ${line(calc.reverseCharge ? 'Moms (omvänd)' : 'Moms 25 %', kr(calc.vat))}
-      ${line('Totalt inkl. moms', kr(calc.totalIncVat))}
-      ${calc.deduction ? line(`${calc.deductionType}-avdrag`, `−${kr(calc.deduction)}`, 'deduct') : ''}
-      ${line('Kunden betalar', kr(calc.toPay, 0), 'big')}
+function lineRow(l, path, markup, locked) {
+  const isMat = l.kind === 'material';
+  const priced = priceLine(l, markup);
+  const dis = locked ? 'disabled' : '';
+  const numInput = (key, label) => `<label>${label}<input type="text" inputmode="decimal" data-type="number" data-bind="${path}.${key}" value="${esc(numVal(l[key]))}" ${dis}></label>`;
+  return `<li class="cline">
+    <div class="cline-head">${sourcePill(l)}<span class="grow"></span>${locked ? '' : `<button type="button" class="icon-btn" data-action="remove-line" data-path="${path}" aria-label="Ta bort rad">✕</button>`}</div>
+    <input type="text" aria-label="Beskrivning" data-bind="${path}.description" value="${esc(l.description)}" ${dis}>
+    <div class="line-grid">
+      ${numInput('quantity', 'Antal')}
+      <label>Enhet<input type="text" data-bind="${path}.unit" value="${esc(l.unit)}" ${dis}></label>
+      ${isMat ? numInput('unitCostExVat', 'Inköp netto/enh.') : numInput('unitPriceExVat', 'À-pris exkl. moms')}
+      <div class="amt"><span class="hint">Belopp</span><strong data-amount-for="${path}">${kr(priced.amountExVat)}</strong></div>
     </div>
-    <hr class="divider">
-    <div class="small"><strong>Din marginal</strong> (visas inte för kunden): påslag material ${kr(calc.margin.materialMarkupAmount, 0)} ·
-      bruttovinst ${kr(calc.margin.grossProfit, 0)} (${formatNumber(calc.margin.grossMarginPercent, 1)} %)</div>
-    ${calc.warnings.map((w) => `<div class="notice" style="margin-top:10px">${esc(w)}</div>`).join('')}
-    ${missing.length ? `<div class="notice" style="margin-top:10px">Saknas för en korrekt ${d.docType}:<ul>${missing.map((m) => `<li>${esc(m)}</li>`).join('')}</ul></div>` : ''}`;
+    ${isMat ? `<div class="hint" data-sell-for="${path}">Säljpris ${kr(priced.unitPriceExVat)}/${esc(l.unit)} (påslag ${esc(markup)} %)</div>` : ''}
+    ${isMat && l.source !== 'prislista' && !locked ? btn('Spara inköpspriset i min prislista', 'save-material', { cls: 'small ghost', attrs: `data-path="${path}"` }) : ''}
+  </li>`;
 }
 
+function addFromListSelect(listPath) {
+  const pl = state.settings.priceList;
+  const opt = (group, kind, items, fmt) => (items.length ? `<optgroup label="${group}">${items.map((x, i) => `<option value="${kind}:${i}">${esc(fmt(x))}</option>`).join('')}</optgroup>` : '');
+  return `<select data-action="add-from-list" data-list="${listPath}" aria-label="Lägg till från prislistan">
+    <option value="">+ Lägg till från prislistan…</option>
+    ${opt('Arbete', 'labor', pl.laborRates, (r) => `${r.name} – ${kr(r.price, 0)}/tim`)}
+    ${opt('Avgifter', 'fee', pl.fees, (f) => `${f.name} – ${kr(f.price, 0)}/${f.unit || 'st'}`)}
+    ${opt('Hyra', 'rental', pl.rentals, (r) => `${r.name} – ${kr(r.price, 0)}/${r.unit || 'dag'}`)}
+    ${opt('Egna material', 'material', pl.materials, (m) => `${m.name} – inköp ${kr(m.cost, 0)}/${m.unit || 'st'}`)}
+  </select>`;
+}
+
+function linesEditor(lines, listPath, markup, locked) {
+  const groups = Object.keys(LINE_KINDS).map((kind) => {
+    const rows = lines.map((l, i) => [l, i]).filter(([l]) => (l.kind || 'other') === kind);
+    if (!rows.length) return '';
+    return `<h3 class="kind-head">${LINE_KINDS[kind]}</h3><ul class="lines">${rows.map(([l, i]) => lineRow(l, `${listPath}.${i}`, markup, locked)).join('')}</ul>`;
+  }).join('');
+  const add = locked ? '' : `<div class="add-lines">${addFromListSelect(listPath)}
+    <div class="row">${Object.entries(LINE_KINDS).map(([k, label]) => btn(`+ ${label.split(' ')[0]}`, 'add-line', { cls: 'small', attrs: `data-list="${listPath}" data-kind="${k}"` })).join('')}</div></div>`;
+  return `${groups || '<p class="muted">Inga rader än.</p>'}${add}`;
+}
+
+function summaryHtml(calc, { margin = false, compact = false } = {}) {
+  const line = (label, value, cls = '') => `<div class="line ${cls}"><span>${label}</span><span>${value}</span></div>`;
+  let h = '<div class="totals">';
+  if (!compact) {
+    h += line(`Arbete (${formatNumber(calc.hours)} tim)`, kr(calc.laborExVat));
+    if (calc.materialExVat) h += line('Material', kr(calc.materialExVat));
+    if (calc.rentalExVat) h += line('Hyra maskiner/ställning', kr(calc.rentalExVat));
+    if (calc.feeExVat) h += line('Avgifter och övrigt', kr(calc.feeExVat));
+  }
+  h += line('Summa exkl. moms', kr(calc.subtotalExVat));
+  h += line(calc.reverseCharge ? 'Moms (omvänd)' : 'Moms 25 %', kr(calc.vat));
+  h += line('Totalt inkl. moms', kr(calc.totalIncVat));
+  if (calc.deduction) h += line(`${calc.deductionType}-avdrag`, `−${kr(calc.deduction)}`, 'deduct');
+  h += line('Kunden betalar', kr(calc.toPay, 0), 'big');
+  h += '</div>';
+  if (calc.warnings.length) h += `<div class="notice" style="margin-top:10px">${calc.warnings.map(esc).join('<br>')}</div>`;
+  if (margin) {
+    const m = calc.margin;
+    h += `<details class="margin"><summary>Intern marginal (visas inte för kunden)</summary><div class="totals small">
+      ${line('Materialinköp netto', kr(m.materialPurchaseExVat))}
+      ${line('Påslag på material', kr(m.materialMarkupAmount))}
+      ${line('Egen lönekostnad', state.settings.internalHourlyCost ? kr(m.internalLaborCost) : 'ange i Inställningar')}
+      ${line('Täckningsbidrag', `${kr(m.grossProfit)} (${formatNumber(m.grossMarginPercent, 1)} %)`, 'strong')}</div></details>`;
+  }
+  return h;
+}
+
+function renderCalc(p) {
+  const c = p.calc;
+  const locked = p.offer.status === 'signed';
+  const calc = offerCalc(p);
+  const fixed = c.pricingMode === 'fixed';
+  const dis = locked ? 'disabled' : '';
+  const nField = (label, path, hint = '') => `<div class="field"><label>${label}<input type="text" inputmode="decimal" data-type="number" data-bind="${path}" value="${esc(numVal(getPath(p, path)))}" ${dis}></label>${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
+  const materials = c.lines.filter((l) => l.kind === 'material' && Number(l.quantity) > 0);
+  return `
+  ${locked ? '<div class="notice ok">Offerten är godkänd och kalkylen är låst. Ändringar och tillägg görs som ÄTA.</div>' : ''}
+  ${isOpen(p.offer.status) ? '<div class="notice">Offerten är skickad. Ändrar du kalkylen behöver du skicka offerten igen.</div>' : ''}
+  <section class="card"><h2>Prissättning</h2>
+    ${seg('calc.pricingMode', c.pricingMode, [['itemized', 'Löpande/specificerat'], ['fixed', 'Fast pris']], locked)}
+    <div class="grid2" style="margin-top:12px">${nField('Materialpåslag (%)', 'calc.materialMarkupPercent', 'Standard från din prislista')}
+    ${fixed ? nField('Fast pris exkl. moms (kr)', 'calc.fixedPriceExVat') : ''}</div>
+    ${fixed ? `<div class="grid2">${nField('Andel arbete (%)', 'calc.fixedLaborSharePercent', 'Underlag för ROT/RUT')}${nField('Beräknade timmar', 'calc.fixedHours')}</div>
+      <p class="hint">Raderna nedan används som internt underlag. Kunden ser bara det fasta priset.</p>` : ''}
+  </section>
+  <section class="card"><h2>Rader</h2>${linesEditor(c.lines, 'calc.lines', c.materialMarkupPercent, locked)}</section>
+  <section class="card"><h2>Summering</h2><div id="live-summary">${summaryHtml(calc, { margin: true })}</div></section>
+  ${materials.length ? `<section class="card"><h2>Beställning till grossist</h2>
+    <p class="small muted">Mängder med spill inräknat, avrundat till hela förpackningar.</p>
+    <ul class="order">${materials.map((l) => `<li><strong>${formatNumber(l.quantity)} ${esc(l.unit)}</strong> ${esc(l.description)}</li>`).join('')}</ul>
+    ${btn('📋 Kopiera beställningslista', 'copy-order', { cls: 'small' })}</section>` : ''}
+  ${btn('Offert →', 'tab', { cls: 'dark block', attrs: 'data-tab="offer"' })}`;
+}
+
+function seg(path, value, options, disabled = false) {
+  return `<div class="seg" role="group">${options.map(([v, label]) => `<button type="button" data-action="seg" data-path="${path}" data-value="${esc(v)}" aria-pressed="${String(value) === String(v)}" ${disabled ? 'disabled' : ''}>${label}</button>`).join('')}</div>`;
+}
+
+// ---------- customer fields ----------
+function field(label, path, { type = 'text', hint = '', value, attrs = '', id } = {}) {
+  const v = value ?? getPath(state.project, path) ?? '';
+  const fid = id || `f-${path.replace(/\./g, '-')}`;
+  return `<div class="field"><label for="${fid}">${label}</label><input id="${fid}" type="${type}" data-bind="${path}" value="${esc(v)}" ${attrs}>${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
+}
+
+function customerCard(p, { locked = false } = {}) {
+  const c = p.customer;
+  const dis = locked ? 'disabled' : '';
+  return `<section class="card"><h2>Kund</h2>
+    ${seg('customer.type', c.type, [['private', 'Privatperson'], ['company', 'Företag/BRF']], locked)}
+    <div class="grid2" style="margin-top:12px">${field(c.type === 'company' ? 'Företagsnamn' : 'Namn', 'customer.name', { attrs: dis })}
+      ${field('Mobil', 'customer.phone', { type: 'tel', attrs: dis })}</div>
+    <div class="grid2">${field('E-post', 'customer.email', { type: 'email', attrs: dis })}
+      ${c.type === 'company' ? field('Momsreg.nr', 'customer.vatNumber', { attrs: dis, hint: 'Krävs vid omvänd moms' }) : field('Arbetsplats', 'customer.workAddress', { attrs: dis })}</div>
+    <div class="field"><label for="f-caddr">Faktureringsadress</label><textarea id="f-caddr" style="min-height:64px" data-bind="customer.address" ${dis}>${esc(c.address)}</textarea></div>
+    ${c.type === 'company' ? `${field('Arbetsplats', 'customer.workAddress', { attrs: dis })}
+      <label class="check"><input type="checkbox" data-bind="calc.reverseCharge" ${p.calc.reverseCharge ? 'checked' : ''} ${dis}> Omvänd betalningsskyldighet (kunden är byggföretag)</label>` : ''}
+  </section>`;
+}
+
+function rotFields(p, { title = 'Uppgifter för ROT/RUT', intro = '' } = {}) {
+  const c = p.customer;
+  const type = deductionOf(p);
+  if (type === 'none') return '';
+  const buyers = c.buyers?.length ? c.buyers : [{ name: '', personalNumber: '' }];
+  const pnHint = (pn) => (!pn ? '' : validPersonalNumber(pn) ? '<span class="ok-text">✔ Giltigt</span>' : '<span class="err-text">Kontrollera personnumret</span>');
+  return `<details class="card" ${missingDeductionDetails(c, type).length ? '' : 'open'}><summary>${title}</summary><div>
+    ${intro ? `<p class="small muted">${intro}</p>` : ''}
+    ${buyers.map((b, i) => `<div class="grid2">${field(`Köpare ${i + 1} namn`, `customer.buyers.${i}.name`)}
+      ${field(`Köpare ${i + 1} personnummer`, `customer.buyers.${i}.personalNumber`, { hint: pnHint(b.personalNumber), attrs: 'inputmode="numeric" placeholder="ÅÅÅÅMMDD-NNNN"' })}</div>`).join('')}
+    ${buyers.length < 2 ? btn('+ Lägg till köpare 2', 'add-buyer', { cls: 'small' }) : ''}
+    ${type === 'ROT' ? `<div style="margin-top:12px">${seg('customer.propertyType', c.propertyType, [['house', 'Villa/fritidshus'], ['brf', 'Bostadsrätt']])}</div>
+      ${c.propertyType === 'brf'
+    ? `<div class="grid2" style="margin-top:10px">${field('BRF:ens org.nr', 'customer.brfOrgNumber')}${field('Lägenhetsnummer', 'customer.apartmentNumber', { hint: 'Skatteverkets fyrsiffriga nummer' })}</div>`
+    : `<div style="margin-top:10px">${field('Fastighetsbeteckning', 'customer.propertyId', { hint: 'T.ex. Uppsala Kåbo 1:23' })}</div>`}` : ''}
+  </div></details>`;
+}
+
+function deductionCard(p, locked) {
+  if (p.customer.type === 'company') return '';
+  const c = p.calc;
+  return `<section class="card"><h2>Skattereduktion</h2>
+    ${seg('calc.deduction', c.deduction, [['ROT', 'ROT'], ['RUT', 'RUT'], ['none', 'Inget avdrag']], locked)}
+    ${c.deduction !== 'none' ? `<div class="grid2" style="margin-top:12px">
+      <div class="field"><label>Antal köpare som delar avdraget</label>${seg('calc.buyerCount', c.buyerCount, [['1', '1'], ['2', '2']], locked)}</div>
+      <div class="field"><label>Kvarvarande avdragsutrymme (kr, valfritt)<input type="text" inputmode="decimal" data-type="number" data-bind="calc.deductionSpaceLeft" value="${esc(numVal(c.deductionSpaceLeft))}" ${locked ? 'disabled' : ''}></label></div></div>
+      <p class="hint">Kunden fyller själv i personnummer och fastighetsbeteckning när offerten godkänns.</p>` : ''}
+  </section>`;
+}
+
+// ---------- sharing / signing ----------
+function shareBox(obj, docType, ataId = '') {
+  if (!obj.share) return '';
+  const data = `data-ata="${ataId}"`;
+  const status = obj.status;
+  const r = obj.response || {};
+  let info = '';
+  if (status === 'signed') {
+    info = `<div class="notice ok"><strong>✔ Godkänd ${r.decidedAt ? new Date(r.decidedAt).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' }) : ''}</strong>
+      av ${esc(r.signerName || '')} (${esc(r.method || 'digitalt')}).${r.docHash ? `<br><span class="small">Dokument-ID ${esc(String(r.docHash).slice(0, 16))}</span>` : ''}</div>`;
+  } else if (status === 'declined') {
+    info = `<div class="notice"><strong>Kunden avböjde.</strong>${r.reason ? `<br>”${esc(r.reason)}”` : ''}</div>`;
+  } else if (isOpen(status)) {
+    info = `<p class="small muted">Skickad ${new Date(obj.share.sentAt).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' })}. Statusen uppdateras automatiskt.</p>`;
+  }
+  const open = isOpen(status);
+  return `<section class="card share"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Kundens godkännande</h2>${statusPill(status)}</div>
+    ${info}
+    ${open ? `<div class="link-box"><input type="text" readonly value="${esc(obj.share.url)}" aria-label="Länk till kunden" id="link-${ataId || 'offer'}"></div>
+      <div class="row share-actions">
+        ${btn('💬 SMS', 'share-sms', { cls: 'small', attrs: data })}
+        ${btn('✉️ E-post', 'share-mail', { cls: 'small', attrs: data })}
+        ${navigator.share ? btn('📤 Dela', 'share-native', { cls: 'small', attrs: data }) : ''}
+        ${btn('📋 Kopiera länk', 'share-copy', { cls: 'small', attrs: data })}
+        ${btn('✍️ Signera på plats', 'share-open', { cls: 'small', attrs: data })}
+      </div>
+      <div class="row" style="margin-top:8px">${btn('🔄 Uppdatera status', 'refresh-status', { cls: 'small ghost', busy: state.busy.refresh })}
+        ${btn('Återkalla', 'withdraw', { cls: 'small ghost danger', attrs: data })}</div>` : ''}
+  </section>`;
+}
+
+function renderOffer(p) {
+  const o = p.offer;
+  const locked = o.status === 'signed';
+  const d = docData(p, 'offert');
+  const missing = validateDocument({ docType: 'offert', company: d.company, customer: d.customer, calc: d.calc });
+  const changed = isOpen(o.status) && o.share?.fingerprint && o.share.fingerprint !== fingerprint(shareDocument(d));
+  const dis = locked ? 'disabled' : '';
+  const canSend = !locked && !missing.length;
+  return `
+  ${shareBox(o, 'offert')}
+  ${changed ? '<div class="notice">Offerten har ändrats sedan den skickades. Skicka den igen så att kunden godkänner rätt version.</div>' : ''}
+  ${customerCard(p, { locked })}
+  ${deductionCard(p, locked)}
+  ${locked ? rotFields(p, { title: 'Kundens ROT/RUT-uppgifter' }) : ''}
+  <section class="card"><h2>Offertens innehåll</h2>
+    <div class="grid2">${field('Offertdatum', 'offer.date', { type: 'date', attrs: dis })}
+      <div class="field"><label>Visa för kunden</label>${seg('offer.display', o.display, [['specified', 'Specificerat'], ['total', 'Totalsumma']], locked)}</div></div>
+    <div class="field"><label for="scope">Arbetsbeskrivning (en rad per moment)</label>
+      <textarea id="scope" data-bind="offer.scopeText" ${dis}>${esc(o.scopeText)}</textarea>
+      <div class="hint">Det här ser kunden, t.ex. ”Täckning av golv, bredspackling 2 ggr, målning 2 strykningar”.</div></div>
+    <div class="field"><label for="res">Förbehåll (en rad per förbehåll)</label><textarea id="res" style="min-height:80px" data-bind="offer.reservationsText" ${dis}>${esc(o.reservationsText)}</textarea></div>
+    <div class="field"><label for="notes">Övrigt till kunden</label><textarea id="notes" style="min-height:64px" data-bind="offer.notes" ${dis}>${esc(o.notes)}</textarea></div>
+  </section>
+  <section class="card"><h2>Att betala</h2><div id="live-summary">${summaryHtml(d.calc, { compact: true })}</div></section>
+  ${missing.length ? `<div class="notice"><strong>Det här saknas innan offerten kan skickas:</strong><ul>${missing.map((m) => `<li>${esc(m)}</li>`).join('')}</ul></div>` : ''}
+  <div class="stack">
+    ${btn('👁 Förhandsgranska / PDF', 'preview', { cls: 'block', attrs: 'data-doc="offert"' })}
+    ${locked ? '' : btn(o.share && o.status !== 'draft' ? '📨 Skicka ny version för godkännande' : '📨 Skicka för godkännande', 'send', { cls: 'primary block', busy: state.busy.send, attrs: `data-ata="" ${canSend ? '' : 'disabled'}` })}
+    ${locked || isOpen(o.status) ? '' : btn('Markera som godkänd på papper', 'manual-approve', { cls: 'ghost block small', attrs: 'data-ata=""' })}
+  </div>`;
+}
+
+// ---------- ÄTA ----------
+function renderAta(p, route) {
+  const a = route.sub && p.atas.find((x) => x.id === route.sub);
+  if (a) return renderAtaEditor(p, a);
+  const list = p.atas.map((x) => {
+    let total = '';
+    try { total = kr(ataCalc(p, x).subtotalExVat); } catch { /* ignore */ }
+    return `<a class="card ata-card" href="#/p/${p.id}/ata/${x.id}"><div class="grow"><div style="font-weight:700">ÄTA ${esc(x.number)} · ${esc(x.title || 'Ny ÄTA')}</div>
+      <div class="small muted">${esc(x.type)} · ${total} exkl. moms</div></div>${statusPill(x.status)}</a>`;
+  }).join('');
+  return `
+  <section class="card"><h2>Ändrings- och tilläggsarbeten</h2>
+    <p class="small muted">Dyker det upp något nytt på plats? Fota, prata in vad som ändrats och skicka till kunden. Kunden godkänner i mobilen innan du utför arbetet, och godkända ÄTA följer med på fakturan.</p>
+    ${p.offer.status !== 'signed' ? '<p class="hint">Tips: ÄTA används normalt efter att offerten är godkänd.</p>' : ''}
+    ${btn('➕ Lägg till ÄTA', 'new-ata', { cls: 'primary block' })}
+  </section>
+  ${list || '<div class="empty muted"><p>Inga ÄTA än.</p></div>'}`;
+}
+
+function renderAtaEditor(p, a) {
+  const idx = p.atas.indexOf(a);
+  const locked = a.status === 'signed';
+  const dis = locked ? 'disabled' : '';
+  const calc = ataCalc(p, a);
+  const missing = validateDocument({ docType: 'ata', company: state.settings.company, customer: p.customer, calc });
+  if (!a.title) missing.push('Rubrik för ÄTA');
+  if (!a.lines.length) missing.push('Minst en rad');
+  const base = `atas.${idx}`;
+  return `<p><a href="#/p/${p.id}/ata">← Alla ÄTA</a></p>
+  <h2>ÄTA ${esc(a.number)}</h2>
+  ${shareBox(a, 'ata', a.id)}
+  ${locked ? '' : `<section class="card"><h3>1. Vad har ändrats?</h3>
+    ${photosGrid(a.images || [], { action: 'add-ata-photo', removeAction: 'remove-ata-photo' })}
+    <div style="margin-top:10px">${micTextarea('ata-input', `data-bind="${base}.input"`, a.input || '', 'T.ex. ”Golvlisten i hallen är rötskadad, kunden vill byta hela listen, ca 8 meter.”')}</div>
+    ${btn('✨ Föreslå ÄTA med AI', 'ata-ai', { cls: 'dark block', busy: state.busy.ata, attrs: 'style="margin-top:10px"' })}
+  </section>`}
+  <section class="card"><h3>${locked ? 'ÄTA' : '2. Beskrivning till kunden'}</h3>
+    ${seg(`${base}.type`, a.type, [['Tillägg', 'Tillägg'], ['Ändring', 'Ändring']], locked)}
+    <div style="margin-top:10px">${field('Rubrik', `${base}.title`, { attrs: dis })}</div>
+    <div class="field"><label for="ata-desc">Beskrivning</label><textarea id="ata-desc" style="min-height:80px" data-bind="${base}.description" ${dis}>${esc(a.description)}</textarea></div>
+    ${field('Påverkan på tidplan', `${base}.scheduleImpact`, { attrs: dis })}
+  </section>
+  <section class="card"><h3>${locked ? 'Rader' : '3. Rader'}</h3>${linesEditor(a.lines, `${base}.lines`, p.calc.materialMarkupPercent, locked)}</section>
+  <section class="card"><h3>Summa</h3><div id="live-summary">${summaryHtml(calc, { compact: false })}</div></section>
+  ${missing.length && !locked ? `<div class="notice"><strong>Saknas innan ÄTA kan skickas:</strong><ul>${missing.map((m) => `<li>${esc(m)}</li>`).join('')}</ul></div>` : ''}
+  <div class="stack">
+    ${btn('👁 Förhandsgranska', 'preview', { cls: 'block', attrs: `data-doc="ata" data-ata="${a.id}"` })}
+    ${locked ? '' : btn(isOpen(a.status) ? '📨 Skicka ny version' : '📨 Skicka till kunden för godkännande', 'send', { cls: 'primary block', busy: state.busy.send, attrs: `data-ata="${a.id}" ${missing.length ? 'disabled' : ''}` })}
+    ${locked || isOpen(a.status) ? '' : btn('Markera som godkänd på papper', 'manual-approve', { cls: 'ghost block small', attrs: `data-ata="${a.id}"` })}
+    ${a.status === 'draft' ? btn('Ta bort ÄTA', 'delete-ata', { cls: 'danger block small', attrs: `data-ata="${a.id}"` }) : ''}
+  </div>`;
+}
+
+// ---------- invoice ----------
+function renderInvoice(p) {
+  if (!p.invoice) {
+    return `<section class="card"><h2>Fakturaunderlag</h2>
+      <p class="muted">När jobbet är klart skapar du ett fakturaunderlag från den godkända offerten och alla godkända ÄTA.
+      Justera faktisk tid, kontrollera ROT/RUT-uppgifterna och skriv ut, mejla eller exportera till ditt bokföringsprogram.</p>
+      ${p.offer.status !== 'signed' ? '<div class="notice">Offerten är inte godkänd än.</div>' : ''}
+      ${btn('🧾 Skapa fakturaunderlag', 'create-invoice', { cls: 'primary block' })}</section>`;
+  }
+  const inv = p.invoice;
+  const d = docData(p, 'faktura');
+  const missing = validateDocument({ docType: 'faktura', company: d.company, customer: d.customer, calc: d.calc });
+  const labor = p.calc.pricingMode === 'itemized' ? p.calc.lines.filter((l) => l.kind === 'labor') : [];
+  const pendingAtas = p.atas.filter((a) => a.status !== 'signed' && a.status !== 'withdrawn' && a.status !== 'declined');
+  return `
+  ${inv.invoicedAt ? `<div class="notice ok">Markerad som fakturerad ${new Date(inv.invoicedAt).toLocaleDateString('sv-SE')}.</div>` : ''}
+  <section class="card"><h2>Faktura ${esc(inv.number)}</h2>
+    <div class="grid2">${field('Fakturadatum', 'invoice.date', { type: 'date' })}
+      <div class="field"><label>Visa för kunden</label>${seg('invoice.display', inv.display, [['specified', 'Specificerat'], ['total', 'Totalsumma']])}</div></div>
+    <p class="small muted">Förfallodatum ${fmtDate(d.dueDate)} (${state.settings.terms.paymentDays} dagar).</p>
+  </section>
+  ${labor.length ? `<section class="card"><h2>Faktisk tid</h2><p class="small muted">Fyll i nedlagd tid om den skiljer sig från offerten.</p>
+    ${labor.map((l) => `<div class="field"><label>${esc(l.description)} <span class="muted">(offert ${formatNumber(l.quantity)} ${esc(l.unit)})</span>
+      <input type="text" inputmode="decimal" data-type="number" data-bind="invoice.laborOverrides.${l.id}" value="${esc(numVal(inv.laborOverrides?.[l.id]))}" placeholder="${formatNumber(l.quantity)}"></label></div>`).join('')}</section>` : ''}
+  <section class="card"><h2>ÄTA</h2>
+    ${approvedAtas(p).length ? `<ul class="list">${approvedAtas(p).map((a) => `<li>✔ ÄTA ${esc(a.number)} ${esc(a.title)} – ${kr(ataCalc(p, a).subtotalExVat)} exkl. moms</li>`).join('')}</ul>` : '<p class="muted small">Inga godkända ÄTA.</p>'}
+    ${pendingAtas.length ? `<div class="notice">${pendingAtas.length} ÄTA är inte godkända och kommer inte med på fakturan.</div>` : ''}
+  </section>
+  ${customerCard(p)}
+  ${rotFields(p, { title: 'ROT/RUT-uppgifter för ansökan', intro: 'Fylls i automatiskt när kunden godkänner offerten digitalt.' })}
+  <section class="card"><h2>Summa</h2><div id="live-summary">${summaryHtml(d.calc, { margin: true })}</div></section>
+  ${missing.length ? `<div class="notice"><strong>Saknas för en korrekt faktura:</strong><ul>${missing.map((m) => `<li>${esc(m)}</li>`).join('')}</ul></div>` : ''}
+  <div class="stack">
+    ${btn('👁 Förhandsgranska / PDF', 'preview', { cls: 'block', attrs: 'data-doc="faktura"' })}
+    ${btn('✉️ Skicka faktura via e-post', 'email-invoice', { cls: 'block', busy: state.busy.email })}
+    ${btn('⬇️ Exportera CSV (Fortnox, Visma, Excel)', 'export-csv', { cls: 'block' })}
+    ${inv.invoicedAt ? '' : btn('Markera som fakturerad', 'mark-invoiced', { cls: 'ghost block small' })}
+  </div>
+  <p class="hint" style="margin-top:12px">Byggkompis tar fram underlaget. Bokföring, kundreskontra och ROT-ansökan görs i ditt bokföringsprogram eller på Skatteverkets e-tjänst.</p>`;
+}
+
+// ---------- settings ----------
+function sField(label, path, { type = 'text', hint = '', textarea = false, number = false } = {}) {
+  const v = getPath(state.settings, path) ?? '';
+  const id = `s-${path.replace(/\./g, '-')}`;
+  return `<div class="field"><label for="${id}">${label}</label>${textarea
+    ? `<textarea id="${id}" style="min-height:80px" data-bind-settings="${path}">${esc(v)}</textarea>`
+    : `<input id="${id}" type="${number ? 'text' : type}" ${number ? 'inputmode="decimal" data-type="number"' : ''} data-bind-settings="${path}" value="${esc(number ? numVal(v) : v)}">`}
+    ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
+}
+
+function priceTable(list, cols, title, addLabel) {
+  const rows = state.settings.priceList[list];
+  return `<h3>${title}</h3><div class="pl-rows">${rows.map((r, i) => `<div class="pl-row">${cols.map(([key, label, kind]) => (kind === 'check'
+    ? `<label class="check small"><input type="checkbox" data-bind-settings="priceList.${list}.${i}.${key}" ${r[key] ? 'checked' : ''}> ${label}</label>`
+    : `<label class="pl-${kind || 'text'}">${label}<input type="text" ${kind === 'num' ? 'inputmode="decimal" data-type="number"' : ''} data-bind-settings="priceList.${list}.${i}.${key}" value="${esc(kind === 'num' ? numVal(r[key]) : (r[key] ?? ''))}"></label>`)).join('')}
+    <button type="button" class="icon-btn" data-action="pl-remove" data-list="${list}" data-index="${i}" aria-label="Ta bort">✕</button></div>`).join('')}</div>
+    ${btn(addLabel, 'pl-add', { cls: 'small', attrs: `data-list="${list}"` })}`;
+}
+
+function renderSettings() {
+  const s = state.settings;
+  const c = s.company;
+  const orgHint = c.orgNumber ? (validOrgNumber(c.orgNumber) || validPersonalNumber(c.orgNumber) ? '<span class="ok-text">✔ Giltigt</span>' : '<span class="err-text">Kontrollera numret</span>') : 'Enskild firma: ditt personnummer';
+  return `<h1>Inställningar</h1>
+  ${state.config.accessCodeRequired ? `<section class="card"><h2>Åtkomstkod</h2>${sField('Kod från den som driftar appen', 'accessCode', { type: 'password' })}</section>` : ''}
+  <section class="card"><h2>Företagsprofil</h2>
+    <p class="small muted">Visas automatiskt på alla offerter, ÄTA och fakturor.</p>
+    <div class="logo-row">${c.logo ? `<img src="${c.logo}" alt="Logotyp" class="logo-preview">` : '<div class="logo-preview empty-logo">Logga</div>'}
+      <div class="row"><label class="btn small">Välj logotyp<input class="visually-hidden" type="file" accept="image/*" data-action="pick-logo"></label>
+      ${c.logo ? btn('Ta bort', 'remove-logo', { cls: 'small ghost' }) : ''}</div></div>
+    <div class="grid2">${sField('Företagsnamn', 'company.name')}${sField('Organisationsnummer', 'company.orgNumber', { hint: orgHint })}</div>
+    <div class="grid2">${sField('Momsreg.nr', 'company.vatNumber', { hint: 'SE + org.nr + 01' })}${sField('Telefon', 'company.phone', { type: 'tel' })}</div>
+    ${sField('Adress', 'company.address', { textarea: true })}
+    <div class="grid2">${sField('E-post', 'company.email', { type: 'email', hint: 'Hit skickas besked när kunden godkänner' })}${sField('Webbplats', 'company.website')}</div>
+    <div class="grid2">${sField('Bankgiro', 'company.bankgiro')}${sField('Swish', 'company.swish')}</div>
+    <div class="grid2">${sField('Plusgiro', 'company.plusgiro')}${sField('IBAN', 'company.iban')}</div>
+    <label class="check"><input type="checkbox" data-bind-settings="company.fSkatt" ${c.fSkatt ? 'checked' : ''}> Godkänd för F-skatt</label>
+  </section>
+  <section class="card"><h2>Prislista och timdebitering</h2>
+    <p class="small muted">AI:n använder alltid dina priser. Alla belopp exkl. moms.</p>
+    <div class="grid2">${sField('Materialpåslag (%)', 'priceList.materialMarkupPercent', { number: true, hint: 'Läggs på ditt grossistpris' })}
+      ${sField('Egen kostnad per timme (kr)', 'internalHourlyCost', { number: true, hint: 'Lön + sociala avgifter. Bara för din marginal.' })}</div>
+    ${priceTable('laborRates', [['name', 'Yrke'], ['price', 'Timpris', 'num']], 'Timpriser', '+ Lägg till yrke')}
+    ${priceTable('fees', [['name', 'Avgift'], ['price', 'Pris', 'num'], ['unit', 'Enhet', 'unit'], ['auto', 'Alltid med', 'check']], 'Avgifter', '+ Lägg till avgift')}
+    ${priceTable('rentals', [['name', 'Maskin/ställning'], ['price', 'Pris', 'num'], ['unit', 'Enhet', 'unit']], 'Hyra som faktureras kunden', '+ Lägg till hyresartikel')}
+    ${priceTable('materials', [['name', 'Material'], ['cost', 'Inköp netto', 'num'], ['unit', 'Enhet', 'unit']], 'Egna materialpriser (grossistnetto)', '+ Lägg till material')}
+    ${s.priceListConfirmed ? '<p class="small ok-text" style="margin-top:12px">✔ Prislistan är genomgången.</p>' : btn('✔ Prislistan stämmer', 'confirm-pricelist', { cls: 'dark block', attrs: 'style="margin-top:14px"' })}
+  </section>
+  <section class="card"><h2>Villkor</h2>
+    <div class="grid2">${sField('Offert giltig (dagar)', 'terms.offerValidDays', { number: true })}${sField('Betalningsvillkor (dagar)', 'terms.paymentDays', { number: true })}</div>
+    ${sField('Villkor mot privatpersoner', 'terms.consumer', { textarea: true })}
+    ${sField('Villkor mot företag', 'terms.business', { textarea: true })}
+    ${sField('Betalningstext', 'terms.payment', { textarea: true })}
+  </section>
+  <section class="card"><h2>Nummerserier</h2>
+    <div class="grid2">${sField('Nästa offertnummer', 'nextNumbers.offert', { number: true })}${sField('Nästa fakturanummer', 'nextNumbers.faktura', { number: true })}</div>
+  </section>
+  <section class="card"><h2>Data</h2><p class="small muted">Jobb, bilder och kunduppgifter sparas i den här enheten. Bilder skickas till AI-tjänsten vid analys.
+    Dokument som skickas för signering sparas på servern tills de gallras.</p>
+    ${btn('Radera alla jobb och inställningar', 'wipe', { cls: 'danger' })}</section>
+  <p class="small muted" style="text-align:center">AI-modell: ${esc(state.config.model || '–')}${state.config.demo ? ' (demoläge)' : ''}</p>`;
+}
+
+// ---------- overlay / preview ----------
 function openOverlay(html) {
   const o = $('#overlay');
   o.innerHTML = html;
   o.hidden = false;
   document.body.style.overflow = 'hidden';
-  o.querySelector('button')?.focus();
+  fitPaper();
 }
-// Scale the A4-width document down to fit narrow phone screens (print is unaffected).
+function closeOverlay() {
+  const o = $('#overlay');
+  o.hidden = true;
+  o.innerHTML = '';
+  document.body.style.overflow = '';
+}
 function fitPaper() {
-  const paper = $('#doc-paper'); const inner = paper?.querySelector('.paper-inner');
-  if (!inner) return;
+  const paper = $('#doc-paper');
+  if (!paper) return;
+  const inner = paper.firstElementChild;
   const scale = Math.min(1, paper.clientWidth / 800);
-  inner.style.transform = scale < 1 ? `scale(${scale})` : '';
-  paper.style.height = scale < 1 ? `${inner.offsetHeight * scale}px` : '';
+  inner.style.transform = `scale(${scale})`;
+  paper.style.height = `${inner.offsetHeight * scale}px`;
 }
 window.addEventListener('resize', fitPaper);
 
-function closeOverlay() {
-  const o = $('#overlay');
-  o.hidden = true; o.innerHTML = '';
-  document.body.style.overflow = '';
-}
-
-function previewDoc() {
+function previewDoc(el) {
   const p = state.project;
-  const d = docData(p);
-  const canEmail = Boolean(d.customer.email);
-  openOverlay(`<div class="sheet"><div class="actions">
-      ${btn('🖨 Skriv ut / spara PDF', 'print')}
-      ${btn(`✉️ Mejla${canEmail ? ` till ${esc(d.customer.email)}` : ''}`, 'email-doc', { cls: 'primary', busy: state.busy.email })}
-      ${btn('Stäng', 'close-overlay', { cls: 'dark' })}</div>
+  const kind = el.dataset.doc;
+  const ata = kind === 'ata' ? p.atas.find((a) => a.id === el.dataset.ata) : null;
+  const d = docData(p, kind, ata);
+  openOverlay(`<div class="sheet"><div class="actions">${btn('🖨 Skriv ut / PDF', 'print')}${btn('Stäng', 'close-overlay', { cls: 'dark' })}</div>
     <div class="paper" id="doc-paper"><div class="paper-inner">${renderDocument(d)}</div></div></div>`);
-  fitPaper();
-}
-
-async function emailDoc() {
-  const p = state.project;
-  const d = docData(p);
-  const subject = `${d.docType === 'faktura' ? 'Faktura' : 'Offert'} ${d.number} – ${d.jobTitle}`;
-  if (!d.customer.email) { toast('Ange kundens e-post under Kund först.', 'error'); return; }
-  if (state.config.emailEnabled) {
-    state.busy.email = true; previewDoc();
-    try {
-      await api.email({ to: d.customer.email, subject, html: renderDocument(d), text: renderDocumentText(d), replyTo: d.company.email || undefined });
-      toast(`Skickat till ${d.customer.email}`);
-    } catch (err) {
-      toast(err.message, 'error');
-    } finally {
-      state.busy.email = false; previewDoc();
-    }
-  } else {
-    // No SMTP on the server: open the user's own mail app with a text version.
-    const href = `mailto:${encodeURIComponent(d.customer.email)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(renderDocumentText(d))}`;
-    window.location.href = href;
-    toast('Spara dokumentet som PDF (Skriv ut → Spara som PDF) och bifoga det i mejlet.');
-  }
-}
-
-function shoppingText(p) {
-  const lines = [`Inköpslista – ${p.plan.job_title}`, ''];
-  p.plan.materials.forEach((m) => lines.push(`☐ ${m.name}: ${m.purchase_label}${m.spec ? ` (${m.spec})` : ''}`));
-  if (p.plan.tools.length) {
-    lines.push('', 'Verktyg:');
-    p.plan.tools.forEach((t) => lines.push(`☐ ${t.name}${t.rentable ? ' (kan hyras)' : ''}`));
-  }
-  return lines.join('\n');
-}
-
-function printShopping() {
-  const p = state.project;
-  const rows = p.plan.materials.map((m) => `<tr><td style="padding:6px;border-bottom:1px solid #ddd;">☐</td><td style="padding:6px;border-bottom:1px solid #ddd;"><strong>${esc(m.name)}</strong><br><span style="color:#666;font-size:12px">${esc(m.spec)}</span></td><td style="padding:6px;border-bottom:1px solid #ddd;text-align:right;white-space:nowrap"><strong>${esc(m.purchase_label)}</strong></td></tr>`).join('');
-  const tools = p.plan.tools.map((t) => `<tr><td style="padding:6px;border-bottom:1px solid #ddd;">☐</td><td style="padding:6px;border-bottom:1px solid #ddd;">${esc(t.name)}</td><td style="padding:6px;border-bottom:1px solid #ddd;text-align:right">${t.rentable ? 'kan hyras' : ''}</td></tr>`).join('');
-  openOverlay(`<div class="sheet"><div class="actions">${btn('🖨 Skriv ut', 'print')}${btn('Stäng', 'close-overlay', { cls: 'dark' })}</div>
-    <div class="paper"><div style="padding:28px;font-family:system-ui,sans-serif;font-size:14px">
-    <h1 style="font-size:20px">Inköpslista: ${esc(p.plan.job_title)}</h1>
-    <p style="color:#666">Spill inräknat, avrundat uppåt till hela förpackningar.</p>
-    <table style="width:100%;border-collapse:collapse">${rows}</table>
-    ${tools ? `<h2 style="font-size:16px;margin-top:20px">Verktyg</h2><table style="width:100%;border-collapse:collapse">${tools}</table>` : ''}
-    </div></div></div>`);
-}
-
-// ---------- views: settings ----------
-function sField(label, path, { type = 'text', hint = '', textarea = false } = {}) {
-  const v = getPath(state.settings, path) ?? '';
-  const id = `s-${path.replace(/\./g, '-')}`;
-  const num = type === 'number';
-  return `<div class="field"><label for="${id}">${label}</label>${textarea
-    ? `<textarea id="${id}" style="min-height:64px" data-bind-settings="${path}">${esc(v)}</textarea>`
-    : `<input id="${id}" type="${type}" ${num ? 'inputmode="decimal" step="any" data-type="number"' : ''} data-bind-settings="${path}" value="${esc(v)}">`}
-    ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
-}
-
-function renderSettings() {
-  const s = state.settings;
-  return `<h1>Inställningar</h1>
-  <section class="card"><h2>Läge</h2>
-    ${seg('settings.mode', s.mode, [['private', 'Privatperson'], ['business', 'Företag']])}
-    <p class="hint">Företagsläget lägger till offert och faktura med ROT/RUT, moms och marginal.</p>
-    <label class="check" style="margin-top:10px"><input type="checkbox" data-bind-settings="includeTools" ${s.includeTools ? 'checked' : ''}> Ta med verktyg som standard</label>
-    ${sField('Standardort för prissökning', 'location')}
-  </section>
-  ${state.config.accessCodeRequired ? `<section class="card"><h2>Åtkomstkod</h2>${sField('Kod från den som driftar appen', 'accessCode', { type: 'password' })}</section>` : ''}
-  <section class="card"><h2>Företagsuppgifter</h2>
-    <div class="grid2">${sField('Företagsnamn', 'company.name')}${sField('Organisationsnummer', 'company.orgNumber')}</div>
-    <div class="grid2">${sField('Momsreg.nr', 'company.vatNumber', { hint: 'SE + org.nr + 01' })}${sField('Telefon', 'company.phone', { type: 'tel' })}</div>
-    ${sField('Adress', 'company.address', { textarea: true })}
-    <div class="grid2">${sField('E-post', 'company.email', { type: 'email' })}${sField('Webbplats', 'company.website')}</div>
-    <div class="grid3">${sField('Bankgiro', 'company.bankgiro')}${sField('Plusgiro', 'company.plusgiro')}${sField('IBAN', 'company.iban')}</div>
-    <label class="check"><input type="checkbox" data-bind-settings="company.fSkatt" ${s.company.fSkatt ? 'checked' : ''}> Godkänd för F-skatt</label>
-  </section>
-  <section class="card"><h2>Standardvärden</h2>
-    <div class="grid2">${sField('Timpris exkl. moms (kr)', 'defaults.hourlyRate', { type: 'number' })}${sField('Påslag material (%)', 'defaults.materialMarkupPercent', { type: 'number' })}</div>
-    <div class="grid2">${sField('Egen kostnad per timme (kr)', 'defaults.internalHourlyCost', { type: 'number' })}${sField('Betalningsvillkor (dagar)', 'defaults.paymentDays', { type: 'number' })}</div>
-    <div class="grid2">${sField('Offert giltig (dagar)', 'defaults.validDays', { type: 'number' })}${sField('Nästa fakturanummer', 'nextNumbers.faktura', { type: 'number' })}</div>
-    ${sField('Text om dröjsmålsränta', 'defaults.lateInterest')}
-  </section>
-  <section class="card"><h2>Data</h2><p class="small muted">Projekt, bilder och kunduppgifter sparas bara i den här enheten. Bilder skickas till AI-tjänsten när du analyserar.</p>
-    ${btn('Radera alla projekt och inställningar', 'wipe', { cls: 'danger' })}</section>
-  <p class="small muted" style="text-align:center">AI-modell: ${esc(state.config.model || '–')}${state.config.demo ? ' (demoläge)' : ''}</p>`;
 }
 
 // ---------- actions ----------
 async function addFiles(files, target, caption = '') {
-  const list = [...files].slice(0, 8);
-  for (const f of list) {
+  for (const f of [...files].slice(0, 8)) {
     try {
-      const img = await prepareImage(f);
-      target.push({ id: newId(), ...img, ...(caption ? { caption } : {}) });
-    } catch (err) {
-      toast(err.message, 'error');
-    }
+      target.push({ id: newId(), ...(await prepareImage(f)), ...(caption ? { caption } : {}) });
+    } catch (err) { toast(err.message, 'error'); }
   }
-}
-
-async function geolocate() {
-  if (!navigator.geolocation) throw new Error('Platstjänster stöds inte.');
-  const pos = await new Promise((res, rej) => navigator.geolocation.getCurrentPosition(res, rej, { timeout: 10000, maximumAge: 600000 }))
-    .catch(() => { throw new Error('Kunde inte hämta position. Skriv in orten i stället.'); });
-  const { latitude, longitude } = pos.coords;
-  const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&zoom=10&accept-language=sv&lat=${latitude}&lon=${longitude}`);
-  if (!r.ok) throw new Error('Kunde inte slå upp orten. Skriv in den i stället.');
-  const j = await r.json();
-  const a = j.address || {};
-  return a.city || a.town || a.village || a.municipality || a.county || '';
 }
 
 function measurementsPayload(d) {
@@ -679,173 +827,447 @@ function measurementsPayload(d) {
   if (d.extraMeasures) m.övrigt = d.extraMeasures;
   return m;
 }
+const imagesPayload = (imgs) => imgs.slice(-8).map(({ data, mediaType, caption }) => ({ data, mediaType, caption }));
 
 async function analyzeDraft() {
   const d = state.draft;
   if (!d.images.length) return;
-  state.busy.analyze = true;
-  render();
+  state.busy.analyze = true; render();
   try {
     const measurements = measurementsPayload(d);
-    const res = await api.analyze({
-      images: d.images.map(({ data, mediaType, caption }) => ({ data, mediaType, caption })),
-      description: d.description, mode: state.settings.mode, includeTools: d.includeTools,
-      location: d.location || undefined, measurements,
-    });
-    const project = {
-      id: newId(), createdAt: Date.now(), description: d.description, images: d.images,
-      includeTools: d.includeTools, location: d.location, measurements, plan: res.plan, answers: [],
-      pendingAnswers: {}, bought: {}, stepsDone: {}, priceIncludeTools: false,
-    };
+    const res = await api.analyze({ images: imagesPayload(d.images), description: d.description, measurements,
+      priceList: priceListForAI(state.settings.priceList) });
+    const project = newProject({ images: d.images, description: d.description, measurements, plan: res.plan });
     await projects.save(project);
-    if (d.location) { state.settings.location = d.location; saveSettingsNow(); }
     state.project = project;
     state.draft = newDraft();
     state.busy.analyze = false;
-    location.hash = `#/p/${project.id}`;
+    location.hash = `#/p/${project.id}/${project.plan.questions?.length ? 'overview' : 'calc'}`;
   } catch (err) {
-    state.busy.analyze = false;
-    render();
-    toast(err.message, 'error');
+    state.busy.analyze = false; render(); toast(err.message, 'error');
   }
 }
+
+const stripPlan = (plan) => ({ ...plan, materials: plan.materials.map(({ gross_quantity, packages, purchase_quantity, purchase_label, ...m }) => m) });
 
 async function refine() {
   const p = state.project;
   const pending = p.pendingAnswers || {};
-  const newAnswers = (p.plan.questions || []).filter((q) => q.kind !== 'photo' && pending[q.id] !== undefined && pending[q.id] !== '')
+  const qs = p.plan.questions || [];
+  const newAnswers = qs.filter((q) => q.kind !== 'photo' && pending[q.id] !== undefined && pending[q.id] !== '')
     .map((q) => ({ question: q.question, answer: String(pending[q.id]) }));
-  const photoQs = (p.plan.questions || []).filter((q) => q.kind === 'photo' && p.images.some((im) => im.caption === q.question));
-  photoQs.forEach((q) => newAnswers.push({ question: q.question, answer: 'Se bifogad bild med samma bildtext.' }));
-  if (pending._extra) newAnswers.push({ question: 'Ytterligare information från användaren', answer: pending._extra });
+  qs.filter((q) => q.kind === 'photo' && p.images.some((im) => im.caption === q.question))
+    .forEach((q) => newAnswers.push({ question: q.question, answer: 'Se bifogad bild med samma bildtext.' }));
+  if (pending._extra) newAnswers.push({ question: 'Ytterligare information från hantverkaren', answer: pending._extra });
   if (!newAnswers.length && !p.newPhotos) { toast('Svara på någon fråga eller lägg till en bild först.', 'error'); return; }
-  state.busy.refine = true;
-  render();
+  if (p.calc.edited && !confirm('Kalkylraderna ersätts med ett nytt förslag. Dina ändringar av raderna försvinner. Fortsätta?')) return;
+  state.busy.refine = true; render();
   try {
     const answers = [...(p.answers || []), ...newAnswers];
-    const res = await api.analyze({
-      images: p.images.slice(-8).map(({ data, mediaType, caption }) => ({ data, mediaType, caption })),
-      description: p.description, mode: state.settings.mode, includeTools: p.includeTools,
-      location: p.location || undefined, measurements: p.measurements,
-      previousPlan: stripPlan(p.plan), answers,
-    });
+    const res = await api.analyze({ images: imagesPayload(p.images), description: p.description, measurements: p.measurements,
+      priceList: priceListForAI(state.settings.priceList), previousPlan: stripPlan(p.plan), answers });
     p.plan = res.plan; p.answers = answers; p.pendingAnswers = {}; p.newPhotos = false;
-    delete p.quote; // quantities may have changed
+    p.calc.lines = linesFromPlan(res.plan, state.settings.priceList); p.calc.edited = false;
+    if (p.offer.status === 'draft') {
+      p.offer.scopeText = (res.plan.scope_of_work || []).join('\n');
+      p.offer.reservationsText = (res.plan.reservations || []).join('\n');
+    }
     await projects.save(p);
-    toast('Förslaget är uppdaterat.');
-  } catch (err) {
-    toast(err.message, 'error');
-  } finally {
-    state.busy.refine = false;
-    render();
+    toast('Kalkylen är uppdaterad.');
+  } catch (err) { toast(err.message, 'error'); } finally { state.busy.refine = false; render(); }
+}
+
+function blankLine(kind) {
+  const base = { id: `l${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, kind, quantity: 1, source: 'manuell' };
+  if (kind === 'labor') {
+    const r = state.settings.priceList.laborRates[0];
+    return { ...base, description: r ? `Arbete ${r.name.toLowerCase()}` : 'Arbete', unit: 'tim', unitPriceExVat: r?.price ?? 0 };
   }
+  if (kind === 'material') return { ...base, description: '', unit: 'st', unitCostExVat: 0 };
+  return { ...base, description: '', unit: kind === 'rental' ? 'dag' : 'st', unitPriceExVat: 0 };
 }
 
-// Send the previous plan without the client-side computed fields.
-function stripPlan(plan) {
-  return { ...plan, materials: plan.materials.map(({ gross_quantity, packages, purchase_quantity, purchase_label, ...m }) => m) };
+function lineFromList(kind, item) {
+  const id = `l${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  if (kind === 'labor') return { id, kind, description: `Arbete ${item.name.toLowerCase()}`, quantity: 1, unit: 'tim', unitPriceExVat: item.price, source: 'prislista' };
+  if (kind === 'material') return { id, kind, description: item.name, quantity: 1, unit: item.unit || 'st', unitCostExVat: item.cost, source: 'prislista' };
+  return { id, kind, description: item.name, quantity: 1, unit: item.unit || (kind === 'rental' ? 'dag' : 'st'), unitPriceExVat: item.price, source: 'prislista' };
 }
 
-async function findPrices() {
+function markEdited(path) {
+  if (path.startsWith('calc.lines')) state.project.calc.edited = true;
+}
+
+function target(el) {
   const p = state.project;
-  const loc = (p.location || state.settings.location || '').trim();
-  if (loc.length < 2) { toast('Ange ort eller postnummer.', 'error'); $('#ploc')?.focus(); return; }
-  state.busy.prices = true;
-  render();
-  try {
-    const items = priceRows(p).slice(0, 25).map((r) => ({
-      id: r.id, name: r.name, spec: r.spec || '', unit: r.unit, package_label: r.package_label ?? null,
-      purchase_label: r.purchase_label, search_term: r.search_term,
-    }));
-    const res = await api.prices({ location: loc, items });
-    p.prices = { report: res.report, fetchedAt: res.fetchedAt, location: loc };
-    state.settings.location = loc; saveSettingsNow();
-    await projects.save(p);
-  } catch (err) {
-    toast(err.message, 'error');
-  } finally {
-    state.busy.prices = false;
-    render();
+  const ataId = el.dataset.ata;
+  if (ataId) {
+    const a = p.atas.find((x) => x.id === ataId);
+    return { obj: a, kind: 'ata', doc: () => docData(p, 'ata', a) };
   }
+  return { obj: p.offer, kind: 'offert', doc: () => docData(p, 'offert') };
+}
+
+async function send(el) {
+  const p = state.project;
+  const t = target(el);
+  const d = t.doc();
+  const missing = validateDocument({ docType: t.kind, company: d.company, customer: d.customer, calc: d.calc });
+  if (missing.length) { toast(`Saknas: ${missing[0]}`, 'error'); return; }
+  state.busy.send = true; render();
+  try {
+    if (t.obj.share && isOpen(t.obj.status)) {
+      await api.withdraw(t.obj.share.id, t.obj.share.ownerKey).catch(() => {});
+    }
+    const doc = shareDocument(d);
+    const validDays = t.kind === 'offert' ? state.settings.terms.offerValidDays : 30;
+    const expiresAt = new Date(`${addDays(t.kind === 'offert' ? p.offer.date : today(), validDays)}T23:59:59`).toISOString();
+    const res = await api.share({ kind: t.kind, document: doc, expiresAt });
+    t.obj.share = { id: res.id, token: res.token, ownerKey: res.ownerKey, url: res.url, sentAt: Date.now(), fingerprint: fingerprint(doc) };
+    t.obj.status = 'sent';
+    t.obj.response = null;
+    if (t.kind === 'ata') t.obj.date = today();
+    await projects.save(p);
+    toast('Klart! Skicka länken till kunden.');
+  } catch (err) { toast(err.message, 'error'); } finally { state.busy.send = false; render(); }
+}
+
+function shareText(el) {
+  const p = state.project;
+  const t = target(el);
+  const d = t.doc();
+  return shareMessage({ docType: t.kind, number: d.number, jobTitle: d.jobTitle, company: d.company, calc: d.calc, url: t.obj.share.url });
+}
+
+function applySigned(p, obj, view) {
+  obj.status = view.status;
+  if (view.response) obj.response = { ...view.response, decidedAt: view.decidedAt, docHash: view.docHash };
+  if (view.status === 'signed' && view.response?.customer) {
+    const c = view.response.customer;
+    const cust = p.customer;
+    if (c.buyers?.length) { cust.buyers = c.buyers; p.calc.buyerCount = Math.min(2, c.buyers.length); }
+    for (const k of ['propertyType', 'propertyId', 'brfOrgNumber', 'apartmentNumber']) if (c[k]) cust[k] = c[k];
+    if (c.email && !cust.email) cust.email = c.email;
+    if (c.phone && !cust.phone) cust.phone = c.phone;
+  }
+}
+
+async function refreshShares({ quiet = false } = {}) {
+  const p = state.project;
+  if (!p) return;
+  const targets = [p.offer, ...p.atas].filter((o) => o.share && isOpen(o.status));
+  if (!targets.length) return;
+  let changed = false;
+  for (const obj of targets) {
+    try {
+      const v = await api.shareStatus(obj.share.id, obj.share.ownerKey);
+      if (v.status !== obj.status) {
+        applySigned(p, obj, v);
+        changed = true;
+        if (v.status === 'signed') toast(`${obj === p.offer ? 'Offerten' : `ÄTA ${obj.number}`} är godkänd av kunden! 🎉`);
+        if (v.status === 'declined') toast(`${obj === p.offer ? 'Offerten' : `ÄTA ${obj.number}`} avböjdes.`, 'error');
+      }
+    } catch (err) {
+      if (!quiet) toast(err.message, 'error');
+    }
+  }
+  if (changed && state.project === p) {
+    await projects.save(p);
+    const active = document.activeElement;
+    if (!active || !['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) render();
+  }
+}
+
+function schedulePolling() {
+  clearInterval(state.pollTimer);
+  const p = state.project;
+  if (state.route.name !== 'project' || !p) return;
+  if ([p.offer, ...p.atas].some((o) => o.share && isOpen(o.status))) {
+    state.pollTimer = setInterval(() => refreshShares({ quiet: true }), 15000);
+  }
+}
+
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
 const actions = {
-  'set-mode': (el) => { state.settings.mode = el.dataset.mode; saveSettingsNow(); render(); },
   tab: (el) => { location.hash = `#/p/${state.project.id}/${el.dataset.tab}`; },
   quick: (el) => {
     const ta = $('#desc');
     state.draft.description = `${state.draft.description ? `${state.draft.description.trimEnd()} ` : ''}${el.dataset.text}.`;
     ta.value = state.draft.description; ta.focus();
   },
-  'remove-photo': (el) => { state.draft.images.splice(Number(el.dataset.index), 1); render(); },
-  dictate: () => {
+  'remove-draft-photo': (el) => { state.draft.images.splice(Number(el.dataset.index), 1); render(); },
+  'remove-ata-photo': (el) => {
+    const a = state.project.atas.find((x) => x.id === state.route.sub);
+    a.images.splice(Number(el.dataset.index), 1); saveProjectSoon(); render();
+  },
+  dictate: (el) => {
     if (state.stopDictation) { state.stopDictation(); state.stopDictation = null; render(); return; }
     try {
-      state.stopDictation = startDictation($('#desc'), {
-        onEnd: () => { state.stopDictation = null; if (parseRoute().name === 'new') render(); },
+      const id = el.dataset.target;
+      state.dictatingId = id;
+      state.stopDictation = startDictation($(`#${id}`), {
+        onEnd: () => { state.stopDictation = null; const b = $(`[data-target="${id}"]`); if (b) { b.classList.remove('recording'); b.textContent = '🎤'; } },
         onError: (m) => toast(m, 'error'),
       });
-      render();
+      el.classList.add('recording'); el.textContent = '■';
     } catch (err) { toast(err.message, 'error'); }
-  },
-  'geolocate-draft': async () => {
-    state.busy.geo = true; render();
-    try { state.draft.location = await geolocate(); } catch (err) { toast(err.message, 'error'); }
-    state.busy.geo = false; render();
-  },
-  'geolocate-project': async () => {
-    state.busy.geo = true; render();
-    try { state.project.location = await geolocate(); saveProjectSoon(); } catch (err) { toast(err.message, 'error'); }
-    state.busy.geo = false; render();
   },
   analyze: analyzeDraft,
   refine,
-  'find-prices': findPrices,
   'answer-choice': (el) => {
     const p = state.project;
     p.pendingAnswers = p.pendingAnswers || {};
     p.pendingAnswers[el.dataset.q] = el.dataset.value;
     saveProjectSoon(); render();
   },
-  'toggle-bought': (el) => { const p = state.project; p.bought = p.bought || {}; p.bought[el.dataset.id] = el.checked; saveProjectSoon(); render(); },
-  'toggle-step': (el) => { const p = state.project; p.stepsDone = p.stepsDone || {}; p.stepsDone[el.dataset.step] = el.checked; saveProjectSoon(); render(); },
   'delete-project': async () => {
-    if (!confirm('Ta bort projektet? Det går inte att ångra.')) return;
+    if (!confirm('Ta bort jobbet? Det går inte att ångra.')) return;
     await projects.remove(state.project.id); state.project = null; location.hash = '#/';
-  },
-  'print-shopping': printShopping,
-  'copy-shopping': async () => {
-    const text = shoppingText(state.project);
-    try {
-      if (navigator.share) await navigator.share({ title: 'Inköpslista', text });
-      else { await navigator.clipboard.writeText(text); toast('Inköpslistan är kopierad.'); }
-    } catch { /* user cancelled */ }
   },
   seg: (el) => {
     const { path, value } = el.dataset;
     const v = /^\d+$/.test(value) ? Number(value) : value;
-    if (path.startsWith('settings.')) {
-      setPath(state.settings, path.slice(9), v); saveSettingsNow();
-    } else {
-      setPath(state.project, path, v); saveProjectSoon();
+    if (path.startsWith('settings.')) { setPath(state.settings, path.slice(9), v); saveSettingsNow(); render(); return; }
+    const p = state.project;
+    setPath(p, path, v);
+    if (path === 'calc.pricingMode' && v === 'fixed' && !p.calc.fixedPriceExVat) {
+      const c = offerCalc({ ...p, calc: { ...p.calc, pricingMode: 'itemized' } });
+      p.calc.fixedPriceExVat = Math.round(c.subtotalExVat);
+      p.calc.fixedHours = c.hours;
+      p.calc.fixedLaborSharePercent = c.subtotalExVat ? Math.round((c.laborExVat / c.subtotalExVat) * 100) : 70;
     }
-    render();
+    if (path === 'customer.type' && v === 'company') p.calc.deduction = 'none';
+    if (path === 'customer.type' && v === 'private') p.calc.reverseCharge = false;
+    saveProjectSoon(); render();
   },
-  'preview-doc': previewDoc,
+  'add-line': (el) => {
+    const p = state.project;
+    const list = getPath(p, el.dataset.list);
+    list.push(blankLine(el.dataset.kind));
+    markEdited(el.dataset.list);
+    saveProjectSoon(); render();
+    const inputs = view.querySelectorAll(`[data-bind^="${el.dataset.list}.${list.length - 1}.description"]`);
+    inputs[0]?.focus();
+  },
+  'remove-line': (el) => {
+    const p = state.project;
+    const parts = el.dataset.path.split('.');
+    const index = Number(parts.pop());
+    getPath(p, parts.join('.')).splice(index, 1);
+    markEdited(el.dataset.path);
+    saveProjectSoon(); render();
+  },
+  'save-material': (el) => {
+    const l = getPath(state.project, el.dataset.path);
+    const name = l.description.replace(/\s*\([^)]*\)\s*$/, '').trim() || l.description;
+    const list = state.settings.priceList.materials;
+    const existing = list.find((m) => m.name.toLowerCase() === name.toLowerCase());
+    if (existing) Object.assign(existing, { cost: Number(l.unitCostExVat) || 0, unit: l.unit });
+    else list.push({ name, cost: Number(l.unitCostExVat) || 0, unit: l.unit });
+    saveSettingsNow();
+    l.source = 'prislista';
+    saveProjectSoon(); render();
+    toast(`”${name}” sparat i prislistan.`);
+  },
+  'copy-order': async () => {
+    const p = state.project;
+    const text = [`Beställning – ${p.plan.job_title}${p.customer.workAddress ? `, ${p.customer.workAddress}` : ''}`, '',
+      ...p.calc.lines.filter((l) => l.kind === 'material' && Number(l.quantity) > 0).map((l) => `${formatNumber(l.quantity)} ${l.unit}  ${l.description}`)].join('\n');
+    try {
+      if (navigator.share) await navigator.share({ title: 'Beställning', text });
+      else { await navigator.clipboard.writeText(text); toast('Beställningslistan är kopierad.'); }
+    } catch { /* cancelled */ }
+  },
+  'add-buyer': () => { state.project.customer.buyers.push({ name: '', personalNumber: '' }); saveProjectSoon(); render(); },
+  preview: previewDoc,
   print: () => window.print(),
   'close-overlay': closeOverlay,
-  'email-doc': emailDoc,
+  send,
+  'share-sms': (el) => {
+    const phone = (state.project.customer.phone || '').replace(/[^\d+]/g, '');
+    window.location.href = `sms:${phone}?&body=${encodeURIComponent(shareText(el))}`;
+  },
+  'share-mail': async (el) => {
+    const p = state.project;
+    const t = target(el);
+    const subject = `${t.kind === 'ata' ? 'ÄTA' : 'Offert'} ${t.doc().number} från ${state.settings.company.name}`;
+    const text = shareText(el);
+    if (state.config.emailEnabled && p.customer.email) {
+      try {
+        await api.email({ to: p.customer.email, subject, text,
+          html: `<p>${esc(text).replace(esc(t.obj.share.url), `<a href="${esc(t.obj.share.url)}">${esc(t.obj.share.url)}</a>`)}</p>`,
+          replyTo: state.settings.company.email || undefined });
+        toast(`Skickat till ${p.customer.email}`);
+        return;
+      } catch (err) { toast(err.message, 'error'); return; }
+    }
+    window.location.href = `mailto:${encodeURIComponent(p.customer.email || '')}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(text)}`;
+  },
+  'share-native': async (el) => {
+    try { await navigator.share({ title: 'Offert', text: shareText(el) }); } catch { /* cancelled */ }
+  },
+  'share-copy': async (el) => {
+    const url = target(el).obj.share.url;
+    try { await navigator.clipboard.writeText(url); toast('Länken är kopierad.'); } catch {
+      const input = $(`#link-${el.dataset.ata || 'offer'}`); input?.select(); toast('Markera och kopiera länken.');
+    }
+  },
+  'share-open': (el) => { window.open(target(el).obj.share.url, '_blank', 'noopener'); },
+  'refresh-status': async () => {
+    state.busy.refresh = true; render();
+    await refreshShares();
+    state.busy.refresh = false; render();
+  },
+  withdraw: async (el) => {
+    if (!confirm('Återkalla länken? Kunden kan då inte längre godkänna.')) return;
+    const t = target(el);
+    try {
+      const v = await api.withdraw(t.obj.share.id, t.obj.share.ownerKey);
+      t.obj.status = v.status === 'withdrawn' ? 'withdrawn' : v.status;
+      if (v.status !== 'withdrawn') applySigned(state.project, t.obj, v);
+      await projects.save(state.project); render();
+    } catch (err) { toast(err.message, 'error'); }
+  },
+  'manual-approve': async (el) => {
+    const name = prompt('Vem godkände (namn)?', state.project.customer.name || '');
+    if (!name) return;
+    const t = target(el);
+    t.obj.status = 'signed';
+    t.obj.response = { method: 'på papper/muntligt', signerName: name, decidedAt: new Date().toISOString() };
+    await projects.save(state.project); render();
+  },
+  'new-ata': async () => {
+    const p = state.project;
+    const n = p.atas.length + 1;
+    const a = { id: newId(), number: `${p.offer.number}-${n}`, createdAt: Date.now(), type: 'Tillägg', title: '', description: '',
+      scheduleImpact: '', input: '', images: [], lines: [], status: 'draft', share: null, response: null };
+    p.atas.push(a);
+    await projects.save(p);
+    location.hash = `#/p/${p.id}/ata/${a.id}`;
+  },
+  'ata-ai': async () => {
+    const p = state.project;
+    const a = p.atas.find((x) => x.id === state.route.sub);
+    const description = (a.input || '').trim();
+    if (description.length < 3) { toast('Beskriv vad som har ändrats först.', 'error'); $('#ata-input')?.focus(); return; }
+    state.busy.ata = true; render();
+    try {
+      const res = await api.ata({ images: imagesPayload(a.images || []).slice(-4), description, jobTitle: p.plan?.job_title,
+        priceList: priceListForAI(state.settings.priceList) });
+      const s = res.ata;
+      Object.assign(a, { title: s.title, type: s.type, description: s.customer_description, scheduleImpact: s.schedule_impact || '',
+        lines: linesFromPlan(s, state.settings.priceList, { includeAutoFees: false }) });
+      await projects.save(p);
+      toast('Förslaget är klart. Kontrollera raderna.');
+    } catch (err) { toast(err.message, 'error'); } finally { state.busy.ata = false; render(); }
+  },
+  'delete-ata': async (el) => {
+    if (!confirm('Ta bort ÄTA?')) return;
+    const p = state.project;
+    p.atas = p.atas.filter((a) => a.id !== el.dataset.ata);
+    await projects.save(p);
+    location.hash = `#/p/${p.id}/ata`;
+  },
+  'create-invoice': async () => {
+    const p = state.project;
+    const s = state.settings;
+    p.invoice = { number: String(s.nextNumbers.faktura), date: today(), display: 'specified', laborOverrides: {}, notes: '' };
+    s.nextNumbers.faktura = Number(s.nextNumbers.faktura) + 1;
+    saveSettingsNow();
+    await projects.save(p); render();
+  },
+  'mark-invoiced': async () => { state.project.invoice.invoicedAt = Date.now(); await projects.save(state.project); render(); },
+  'export-csv': () => {
+    const p = state.project;
+    const d = docData(p, 'faktura');
+    download(`fakturaunderlag-${d.number}.csv`, toCsv(d.calc, { number: d.number, customerName: p.customer.name }), 'text/csv;charset=utf-8');
+  },
+  'email-invoice': async () => {
+    const p = state.project;
+    const d = docData(p, 'faktura');
+    if (!p.customer.email) { toast('Ange kundens e-post under Kund först.', 'error'); return; }
+    const subject = `Faktura ${d.number} – ${d.jobTitle}`;
+    if (state.config.emailEnabled) {
+      state.busy.email = true; render();
+      try {
+        await api.email({ to: p.customer.email, subject, html: renderDocument(d), text: invoiceText(d), replyTo: d.company.email || undefined });
+        toast(`Skickat till ${p.customer.email}`);
+      } catch (err) { toast(err.message, 'error'); } finally { state.busy.email = false; render(); }
+    } else {
+      window.location.href = `mailto:${encodeURIComponent(p.customer.email)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(invoiceText(d))}`;
+      toast('Spara fakturan som PDF (Förhandsgranska → Skriv ut) och bifoga den i mejlet.');
+    }
+  },
+  'pl-add': (el) => {
+    const blank = { laborRates: { name: '', price: 0 }, fees: { name: '', price: 0, unit: 'st', auto: false },
+      rentals: { name: '', price: 0, unit: 'dag' }, materials: { name: '', cost: 0, unit: 'st' } }[el.dataset.list];
+    state.settings.priceList[el.dataset.list].push(blank);
+    saveSettingsNow(); render();
+  },
+  'pl-remove': (el) => {
+    state.settings.priceList[el.dataset.list].splice(Number(el.dataset.index), 1);
+    saveSettingsNow(); render();
+  },
+  'confirm-pricelist': () => { state.settings.priceListConfirmed = true; saveSettingsNow(); render(); toast('Prislistan är sparad.'); },
+  'remove-logo': () => { state.settings.company.logo = ''; saveSettingsNow(); render(); },
   wipe: async () => {
-    if (!confirm('Radera alla projekt, bilder och inställningar på den här enheten?')) return;
+    if (!confirm('Radera alla jobb, bilder och inställningar på den här enheten?')) return;
     await projects.clear(); localStorage.clear();
     state.settings = loadSettings(); state.project = null; state.draft = newDraft();
     toast('All data raderad.'); location.hash = '#/'; render();
   },
 };
 
+// ---------- live updates while typing ----------
+function updateLive() {
+  const p = state.project;
+  if (!p) return;
+  const markup = p.calc.materialMarkupPercent;
+  view.querySelectorAll('[data-amount-for]').forEach((el) => {
+    const l = getPath(p, el.dataset.amountFor);
+    if (l) el.textContent = kr(priceLine(l, markup).amountExVat);
+  });
+  view.querySelectorAll('[data-sell-for]').forEach((el) => {
+    const l = getPath(p, el.dataset.sellFor);
+    if (l) el.textContent = `Säljpris ${kr(priceLine(l, markup).unitPriceExVat)}/${l.unit} (påslag ${markup} %)`;
+  });
+  const box = $('#live-summary');
+  if (!box) return;
+  const { tab, sub } = state.route;
+  if (tab === 'calc') box.innerHTML = summaryHtml(offerCalc(p), { margin: true });
+  else if (tab === 'offer') box.innerHTML = summaryHtml(offerCalc(p), { compact: true });
+  else if (tab === 'invoice') box.innerHTML = summaryHtml(invoiceCalc(p), { margin: true });
+  else if (tab === 'ata' && sub) {
+    const a = p.atas.find((x) => x.id === sub);
+    if (a) box.innerHTML = summaryHtml(ataCalc(p, a));
+  }
+}
+
+function handleBind(el, { rerender = false } = {}) {
+  if (el.dataset.bindDraft) {
+    setPath(state.draft, el.dataset.bindDraft, readInput(el));
+    if (el.dataset.bindDraft.startsWith('measurements.')) { const a = $('#areas'); if (a) a.innerHTML = areasText(state.draft.measurements); }
+  } else if (el.dataset.bindSettings) {
+    setPath(state.settings, el.dataset.bindSettings, readInput(el));
+    saveSettingsNow();
+    if (rerender) render();
+  } else if (el.dataset.bind && state.project) {
+    setPath(state.project, el.dataset.bind, readInput(el));
+    markEdited(el.dataset.bind);
+    saveProjectSoon();
+    if (rerender) render(); else updateLive();
+  }
+}
+
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-action]');
-  if (!el || el.tagName === 'INPUT') return;
+  if (!el || el.tagName === 'INPUT' || el.tagName === 'SELECT') return;
   const fn = actions[el.dataset.action];
   if (fn) { e.preventDefault(); fn(el); }
 });
@@ -853,47 +1275,40 @@ document.addEventListener('click', (e) => {
 document.addEventListener('change', async (e) => {
   const el = e.target;
   const action = el.dataset?.action;
-  if (action === 'pick-photos') {
-    await addFiles(el.files, state.draft.images); render(); return;
-  }
+  if (action === 'pick-photos') { await addFiles(el.files, state.draft.images); render(); return; }
   if (action === 'add-project-photo') {
     const p = state.project;
     await addFiles(el.files, p.images, el.dataset.caption || '');
     p.newPhotos = true; await projects.save(p); render();
-    toast('Bilden är tillagd. Tryck ”Uppdatera förslaget” när du är klar.');
+    toast('Bilden är tillagd. Tryck ”Uppdatera kalkylen” när du är klar.');
     return;
   }
-  if (action === 'toggle-bought' || action === 'toggle-step') { actions[action](el); return; }
-  if (action === 'edit-net') {
-    const p = state.project;
-    const m = p.plan.materials.find((x) => x.id === el.dataset.id);
-    const v = Number(String(el.value).replace(',', '.'));
-    if (m && Number.isFinite(v) && v >= 0) {
-      Object.assign(m, { net_quantity: v, calculation: 'Ändrat manuellt' }, computePurchase({ ...m, net_quantity: v }));
-      delete p.quote;
-      saveProjectSoon(); render();
-    }
+  if (action === 'add-ata-photo') {
+    const a = state.project.atas.find((x) => x.id === state.route.sub);
+    a.images = a.images || [];
+    await addFiles(el.files, a.images);
+    await projects.save(state.project); render();
     return;
   }
-  if (el.type === 'checkbox') handleBind(el);
+  if (action === 'pick-logo') {
+    try { state.settings.company.logo = await prepareLogo(el.files[0]); saveSettingsNow(); render(); } catch (err) { toast(err.message, 'error'); }
+    return;
+  }
+  if (action === 'add-from-list') {
+    const [kind, i] = el.value.split(':');
+    if (!kind) return;
+    const listKey = { labor: 'laborRates', fee: 'fees', rental: 'rentals', material: 'materials' }[kind];
+    const item = state.settings.priceList[listKey][Number(i)];
+    getPath(state.project, el.dataset.list).push(lineFromList(kind, item));
+    markEdited(el.dataset.list);
+    saveProjectSoon(); render();
+    return;
+  }
+  // Checkboxes and fields that change what is shown: re-render.
+  const structural = el.type === 'checkbox' || el.type === 'date'
+    || /^(customer\.buyers\.\d+\.personalNumber|company\.orgNumber|calc\.materialMarkupPercent)$/.test(el.dataset?.bind || el.dataset?.bindSettings || '');
+  if (el.dataset?.bindDraft || el.dataset?.bindSettings || el.dataset?.bind) handleBind(el, { rerender: structural });
 });
-
-function handleBind(el) {
-  if (el.dataset.bindDraft) {
-    setPath(state.draft, el.dataset.bindDraft, readInput(el));
-    if (el.dataset.bindDraft.startsWith('measurements.')) { const a = $('#areas'); if (a) a.innerHTML = areasText(state.draft.measurements); }
-  } else if (el.dataset.bindSettings) {
-    setPath(state.settings, el.dataset.bindSettings, readInput(el));
-    saveSettingsNow();
-  } else if (el.dataset.bind && state.project) {
-    setPath(state.project, el.dataset.bind, readInput(el));
-    saveProjectSoon();
-    if (el.dataset.bind.startsWith('quote.')) {
-      if (el.type === 'checkbox' && el.dataset.bind === 'quote.reverseCharge') render();
-      else updateQuoteSummary();
-    }
-  }
-}
 
 document.addEventListener('input', (e) => {
   const el = e.target;
@@ -904,26 +1319,20 @@ document.addEventListener('input', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('#overlay').hidden) closeOverlay();
 });
-
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshShares({ quiet: true }); });
 window.addEventListener('hashchange', () => { closeOverlay(); render(); window.scrollTo(0, 0); });
-
-// After render on the new-job page, show computed areas.
-const observer = new MutationObserver(() => { const a = $('#areas'); if (a && !a.innerHTML) a.innerHTML = areasText(state.draft.measurements); });
-observer.observe(view, { childList: true });
 
 async function init() {
   try {
     state.config = await api.config();
     if (state.config.demo) {
       const b = $('#banner');
-      b.textContent = 'Demoläge: servern har ingen API-nyckel, så analyser och priser är exempeldata.';
+      b.textContent = 'Demoläge: servern har ingen API-nyckel, så AI-förslagen är exempeldata.';
       b.hidden = false;
     }
   } catch { /* offline: keep defaults */ }
   render();
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
-  }
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 
 init();

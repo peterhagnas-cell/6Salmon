@@ -1,88 +1,130 @@
 # Byggkompis
 
-**Fota rummet, säg vad du vill göra och få inköpslista, priser i närheten, arbetssteg samt offert eller faktura.**
+**Kalkyl, offert med digital signering, ÄTA och fakturaunderlag för hantverksföretag – från ett foto.**
 
-Byggkompis är en mobilanpassad webbapp (PWA, kan installeras på hemskärmen) för privatpersoner och hantverkare.
-Claude (Anthropics AI) tittar på bilderna, räknar fram mängder och planerar arbetet. Pengar och mängder räknas
-sedan av vanlig, testad kod, inte av AI:n.
+Hantverkaren fotar jobbet och pratar in vad kunden vill ha. Claude (Anthropics AI) tittar på bilderna och föreslår
+tidsåtgång, material med spill och vad kunden ska se i arbetsbeskrivningen. Appen prissätter allt med **företagets egna
+timpriser, avgifter och materialpåslag**. Offerten skickas som en länk via SMS eller e-post, och kunden godkänner i
+mobilen med ritad signatur och fyller själv i personnummer och fastighetsbeteckning för ROT/RUT. Ändringar under
+jobbet hanteras som ÄTA på samma sätt. Till sist blir allt ett fakturaunderlag som förs över till Fortnox eller Visma.
 
-| Översikt och följdfrågor | Inköpslista | Priser | Offert | Faktura (PDF) |
-|---|---|---|---|---|
-| ![](docs/screenshots/1-oversikt.png) | ![](docs/screenshots/2-inkopslista.png) | ![](docs/screenshots/3-priser.png) | ![](docs/screenshots/4-offert.png) | ![](docs/screenshots/5-faktura-pdf.png) |
+Pengar och mängder räknas av vanlig, testad kod, inte av AI:n.
 
-Skärmbilderna är tagna i demoläge och visar exempeldata.
+| Kalkyl med egna priser | Offert skickad | Kunden fyller i ROT | Kunden har godkänt | ÄTA | Fakturaunderlag |
+|---|---|---|---|---|---|
+| ![](docs/screenshots/1-kalkyl.png) | ![](docs/screenshots/2-offert-skickad.png) | ![](docs/screenshots/3-kund-rot-uppgifter.png) | ![](docs/screenshots/4-kund-kvitto.png) | ![](docs/screenshots/5-ata.png) | ![](docs/screenshots/6-faktura.png) |
+
+Skärmbilderna är tagna i demoläge och visar exempeldata. Ett exempel på fakturaunderlaget som PDF finns i
+[`docs/exempel-faktura.pdf`](docs/exempel-faktura.pdf).
 
 ---
 
-## 1. Befintliga alternativ (research, december 2026)
+## 1. Målgrupp och marknad (research, december 2026)
+
+Byggkompis riktar sig **enbart till hantverksföretag**: målare, snickare, golvläggare, plattsättare och små byggfirmor
+med 1–20 anställda.
 
 | Kategori | Exempel | Vad de gör | Vad som saknas |
 |---|---|---|---|
-| AI-visualisering | GenRoom, InterioAI, RenoLens, Reni, Pilt | Fota rummet och se det i ny stil | Ingen materiallista med mängder, inga priser, inga arbetssteg, ingen offert |
-| Offert/projekt för hantverkare | Bygglet, Hantverksdata (~5 000 företag), Fieldly, Handyfy, Next | Offert → arbetsorder → faktura, tidrapport, ROT | Man måste själv mäta, räkna material och skriva in allt. Ingen bildanalys |
-| Bokföring med fakturering | Fortnox, Spiris, Lundify (från 149 kr/mån) | Faktura, ROT/RUT-ansökan, bokföring | Ingen planering av själva jobbet |
-| Butikernas egna kalkylatorer | Färg-/golvkalkylatorer hos kedjorna | Mängd för en produkt | Bara en kedja, ingen helhet |
+| Offert/projekt för hantverkare | Bygglet, Hantverksdata, Fieldly, Handyfy, Next | Offert → arbetsorder → faktura, tidrapport, ROT | Hantverkaren mäter, räknar material och skriver in allt själv. Ingen bildanalys |
+| Bokföring med fakturering | Fortnox, Visma/Spiris | Faktura, reskontra, ROT/RUT-ansökan, bokföring | Ingen kalkyl av själva jobbet |
+| Digital signering | Scrive, Oneflow, Zigned | Avtal med BankID | Vet inget om ROT, ÄTA eller hantverksjobb |
+| AI-visualisering | GenRoom, InterioAI m.fl. | Visar rummet i ny stil | Ingen kalkyl, ingen offert |
 
-**Lucka på marknaden:** ingen av dem går hela vägen från *foto + beskrivning* till *mängder med spill → priser i
-närheten → steg-för-steg → offert/faktura med ROT/RUT*. Det är den luckan Byggkompis fyller. Den ersätter inte
-Fortnox eller Bygglet för bokföring, men kan bli ingången som skapar underlaget.
+**Luckan:** inget verktyg går från *foto + inpratad beskrivning* till *kalkyl med egna priser → offert som kunden
+signerar i mobilen med ROT-uppgifter → ÄTA → fakturaunderlag*. Byggkompis ersätter **inte** bokföringen. Appen skapar
+underlaget och exporterar det, så att företaget kan fortsätta använda Fortnox eller Visma.
 
-## 2. Funktioner (det som finns i prototypen)
+## 2. Funktioner
 
-**Båda lägena**
-- 📷 Fota med kameran eller välj bilder, upp till 8 per analys. Bilderna krymps i telefonen (max 1568 px) så de laddas upp snabbare och kostar mindre.
-- 🎤 Prata in (svensk taligenkänning i webbläsaren) eller skriv vad du vill göra. Det finns snabbval för vanliga jobb.
-- 📏 Valfri måttguide: med längd, bredd, takhöjd, dörrar och fönster räknas vägg-, golv- och listytor ut direkt. AI:n använder alltid dina mått före sina egna uppskattningar och visar varje mått som *uppmätt*, *uppskattat* eller *antagande*.
-- 🤖 AI-analys för alla typer av hantverksjobb: vad den ser på bilderna, material, verktyg (om du vill ha dem), arbetssteg med tider och tips, säkerhet, regler och om ROT eller RUT gäller.
-- ❓ AI:n ställer följdfrågor och kan be om fler bilder ("hela väggen med tumstock i bild"). Du svarar eller fotar och trycker sedan på *Uppdatera förslaget*.
-- 🧮 Spill och avrundning är deterministisk kod. AI:n anger nettobehovet, och appen lägger på spill med ett golv per kategori (färg 10 %, golv 10 %, tapet 15 % …) och avrundar uppåt till hela förpackningar. Du kan ändra nettobehovet och då räknas allt om.
-- 🛒 Priser i närheten: Claude söker på webben (webbsökning med din ort) efter byggvaruhus och färgbutiker. Du ser billigast totalt, summan per butik och upp till 3 erbjudanden per vara med länkar.
-- ✅ Arbetssteg att bocka av med en förloppsindikator. Inköpslistan kan bockas av, skrivas ut, delas eller kopieras.
-- 💾 Projekten sparas lokalt i telefonen (IndexedDB) och appen fungerar offline förutom AI-anropen.
+**Kalkyl från foto och röst**
+- 📷 Fota med mobilen (upp till 8 bilder). Bilderna krymps i telefonen så att de laddas upp snabbt och kostar mindre.
+- 🎤 Prata in uppdraget (svensk taligenkänning) eller skriv. Det finns snabbval för vanliga jobb.
+- 📏 Valfria mått: väggar, golv och lister räknas ut direkt och AI:n använder dina mått före sina egna uppskattningar.
+- 🤖 AI:n föreslår **timmar per yrke**, **material med spill** (avrundat till hela förpackningar), **hyra** av
+  ställning eller maskin när det behövs, en **arbetsbeskrivning för kunden** (t.ex. ”Täckning av golv, bredspackling
+  2 ggr, målning 2 strykningar”), **förbehåll** och om ROT eller RUT gäller. Den ställer följdfrågor och kan be om fler
+  bilder.
+- Ingen steg-för-steg-guide och ingen verktygslista. Hantverkaren kan sitt jobb.
 
-**Företagsläge** (växla uppe till höger)
-- Offert och faktura ur samma projekt, med nummerserier.
-- Prissättning: **timmar × timpris** eller **fast totalsumma** (med andel arbete för ROT/RUT).
-- **Marginal**: påslag på material i procent, plus en intern beräkning av bruttovinst utifrån din egen timkostnad. Den syns aldrig för kunden.
-- **ROT 30 % / RUT 50 %** på arbetskostnad inkl. moms, med tak (50 000 / 75 000 kr per köpare och år), två köpare och kundens kvarvarande utrymme. Moms 25 %, öresavrundning.
-- Kund som är företag ger möjlighet till **omvänd byggmoms**. Då blir momsen 0 och ROT stängs av automatiskt.
-- Visning: specificerade rader eller **bara totalsumma** (arbetskostnaden visas ändå när ROT gäller, eftersom Skatteverket kräver det).
-- En kontroll av obligatoriska uppgifter varnar om t.ex. momsreg.nr, personnummer eller fastighetsbeteckning saknas.
-- **Förhandsgranska → Skriv ut / Spara PDF → Mejla.** Mejl skickas via serverns SMTP om det är konfigurerat, annars öppnas din egen mejlapp.
+**Egen prislista och timdebitering**
+- Timpriser per yrke (t.ex. *Snickare 650 kr exkl. moms*), avgifter (t.ex. *Framkörningsavgift 450 kr*, kan läggas på
+  automatiskt), hyresartiklar som faktureras kunden (byggställning, skylift, golvslip) och egna grossistnetton för material.
+- Standardpåslag på material (t.ex. 15 %) på ditt eget inköpspris. Inga butikspriser hämtas, eftersom hantverkare
+  köper till nettopris hos grossist.
+- AI:n får namnen i prislistan och återanvänder dem. Varje rad märks *Din prislista* eller *Uppskattat pris*, och ett
+  uppskattat inköpspris sparas i prislistan med ett tryck.
+- Löpande/specificerat pris eller fast pris (med andel arbete för ROT/RUT). Intern marginal (täckningsbidrag) visas bara
+  för dig. Beställningslista till grossisten kan kopieras.
 
-### Medvetna avgränsningar (förslag till nästa version)
-- Inga användarkonton eller molnsynk. Data finns bara i enheten.
-- Inga riktiga butiks-API:er. Priserna kommer från webbsökning, kan vara inaktuella och visar inte lagerstatus. Appen säger det tydligt.
-- Ingen automatisk ROT-ansökan (XML-fil till Skatteverket), ingen OCR med kontrollsiffra, ingen export till Fortnox eller Visma.
-- Ingen inbyggd PDF-bilaga i mejlet. Mejlet skickas som HTML, och vid mejl via egen app sparar man PDF och bifogar den själv.
+**Företagsprofil och villkor**
+- Logotyp, org.nr (kontrolleras), momsreg.nr, F-skatt, adress, bankgiro, plusgiro, Swish och IBAN kommer automatiskt
+  med på alla dokument.
+- Standardvillkor med hänvisning till **Hantverkarformuläret 17** för privatpersoner och **AB 04** för företag,
+  offertens giltighetstid och betalningsvillkor. Allt kan ändras.
+- Nummerserier för offert och faktura. En kontroll stoppar utskick om något obligatoriskt saknas.
+
+**Digital signering (offertgodkännande)**
+- *Skicka för godkännande* skapar en unik länk. Den skickas via **SMS**, **e-post**, mobilens dela-meny eller kopieras.
+  Kunden kan också signera på plats i din telefon.
+- Kunden ser offerten i mobilen och trycker **Godkänn offert** efter att ha skrivit sitt namn, **ritat sin signatur**
+  och kryssat i att villkoren är lästa. Kunden kan också avböja med ett meddelande.
+- Som bevis sparas namn, signatur, tidpunkt, IP-adress, webbläsare och ett SHA-256-kontrollvärde för exakt det
+  dokument som godkändes. Kunden får ett kvitto och kan spara en PDF.
+- Statusen (skickad → öppnad → godkänd/avböjd) uppdateras automatiskt i appen. Med SMTP konfigurerat får företaget ett
+  mejl när kunden svarar. Om offerten ändras efter utskick varnar appen och en ny version kan skickas. Den gamla länken
+  återkallas då.
+- Godkänd offert låser kalkylen. Ändringar görs därefter som ÄTA.
+
+**Kunduppgifter för ROT/RUT – ifyllda av kunden**
+- När offerten har ROT- eller RUT-avdrag fyller kunden själv i namn och **personnummer** (en eller två köpare, med
+  kontrollsiffra), samt **fastighetsbeteckning** eller **bostadsrättsförening (org.nr) och lägenhetsnummer**.
+- Uppgifterna valideras både i mobilen och på servern och förs automatiskt in i jobbet och på fakturaunderlaget.
+
+**ÄTA-hantering**
+- *Lägg till ÄTA*: ta en bild, prata in vad som ändrats och tryck *Föreslå ÄTA med AI*. Du får rubrik, beskrivning till
+  kunden, påverkan på tidplanen och prissatta rader enligt prislistan.
+- Skickas till kunden för godkännande på samma sätt som offerten. Godkända ÄTA följer med på fakturan.
+
+**Fakturaunderlag**
+- Godkänd offert plus godkända ÄTA, med faktisk tid om den skiljer sig från offerten. ROT/RUT med tak
+  (50 000 / 75 000 kr per köpare), moms 25 %, omvänd byggmoms för företagskunder och öresavrundning.
+- Förhandsgranska → Skriv ut / spara PDF, skicka via e-post och **exportera CSV** för Fortnox, Visma eller Excel.
+- Ingen bokföring och ingen kundreskontra. Det sköts i bokföringsprogrammet.
 
 ## 3. Arkitektur
 
 ```
 public/                 PWA (vanilla JS, ingen byggprocess)
-  js/app.js             vyer, routing, händelser
-  js/images.js          krymper bilder i webbläsaren
-  js/speech.js          svensk taligenkänning (Web Speech API)
-  js/document.js        offert/faktura som HTML (skärm, utskrift, mejl)
-  js/store.js           localStorage + IndexedDB
-  shared/quantities.js  spill, avrundning, rumsytor        ← delas med servern
-  shared/invoice.js     moms, ROT/RUT, tak, marginal        ← delas med servern
+  js/app.js             hantverkarens app: jobb, kalkyl, offert, ÄTA, faktura, inställningar
+  js/sign.js            kundens signeringssida (/s/<länk>)
+  js/document.js        offert/ÄTA/faktura som HTML (skärm, utskrift, PDF, mejl)
+  js/store.js           inställningar (localStorage) och jobb med bilder (IndexedDB)
+  shared/invoice.js     moms, ROT/RUT, tak, fast pris, marginal, validering, CSV   ← delas med servern
+  shared/pricing.js     AI-förslag → rader med företagets prislista               ← delas med servern
+  shared/quantities.js  spill och avrundning till hela förpackningar              ← delas med servern
+  shared/validate.js    personnummer, org.nr, fastighetsbeteckning (Luhn)         ← delas med servern
 server/                 Node 22 + Express
-  app.js                API: /api/analyze, /api/prices, /api/email, /api/config
-  ai/claude.js          Claude-anrop (bild + strukturerat JSON-svar, webbsökning)
-  ai/schemas.js         Zod-scheman för planen och prisrapporten
-  ai/prompts.js         systemprompter (svenska, byggregler)
+  app.js                API: analyze, ata, shares (skicka/status/återkalla), public sign/decline, email
+  lib/shares.js         SQLite (node:sqlite) för skickade dokument och signaturer, gallring
+  ai/claude.js          Claude-anrop: bilder + strukturerat JSON-svar
+  ai/schemas.js         Zod-scheman för kalkylförslag och ÄTA
+  ai/prompts.js         systemprompter (svenska, yrkeskalkylator)
   ai/mock.js            demoläge utan API-nyckel
 ```
 
-- **Bildanalys:** `claude-opus-5-5` med adaptivt tänkande (effort `high`) och *structured outputs*, så svaret alltid följer JSON-schemat. Serverns reservmodell (`fallbacks: "default"`) tar över om modellen avböjer.
-- **Prissökning:** Claude med verktyget `web_search` (ort som `user_location`, max 8 sökningar) och ett strikt verktyg `report_prices` för resultatet. Hanterar `pause_turn` och flera omgångar.
-- **API-nyckeln finns bara på servern.** Webbläsaren pratar med din server, aldrig direkt med Anthropic.
-- **Skydd:** valfri åtkomstkod (`APP_ACCESS_CODE`), begränsning per IP, validering av all indata, max storlek på bilder. E-post via servern är avstängd om ingen åtkomstkod finns, så servern inte kan missbrukas för spam.
+- **AI:** `claude-opus-5-5` med *structured outputs*, så svaret alltid följer JSON-schemat. Kalkylen körs med effort
+  `high`, ÄTA med `medium`. Serverns reservmodell (`fallbacks: "default"`) tar över om modellen avböjer en förfrågan.
+- **Data:** jobb, bilder och prislista finns i hantverkarens telefon. Bara dokument som skickas till kund lagras på
+  servern (SQLite), utan interna marginaler och utan bilder. Hantverkaren når status med en hemlig ägarnyckel och kunden
+  med en separat slumpad länk.
+- **API-nyckeln finns bara på servern.** Skydd: valfri åtkomstkod (`APP_ACCESS_CODE`), begränsning per IP, validering av
+  all indata och kontroll att signaturen verkligen är en PNG. En offert kan inte signeras två gånger, och inte efter att
+  den återkallats eller gått ut.
 
 ## 4. Kom igång lokalt
 
-Kräver Node 20 eller senare.
+Kräver Node 22.13 eller senare (för inbyggda `node:sqlite`).
 
 ```bash
 npm install
@@ -92,26 +134,31 @@ npm install
 npm start
 ```
 
-Öppna http://localhost:3000. Utan API-nyckel körs **demoläge** med exempeldata, så att du kan klicka igenom allt gratis.
+Öppna http://localhost:3000. Utan API-nyckel körs **demoläge** med exempeldata, så att du kan klicka igenom hela
+flödet gratis. Öppna offertlänken i ett annat fönster för att se kundens sida.
 
-För riktig AI: skapa en API-nyckel på https://platform.claude.com (Settings → API keys, lägg in betalkort och en
-utgiftsgräns) och starta så här:
+För riktig AI: logga in i Claude Console (https://platform.claude.com), skapa en API-nyckel under *Settings → API keys*
+och sätt en utgiftsgräns. Starta sedan så här:
 
 ```bash
 ANTHROPIC_API_KEY=sk-ant-... APP_ACCESS_CODE=valfri-kod npm start
 ```
 
-Se `.env.example` för alla inställningar.
+Se `.env.example` för alla inställningar (`DATA_DIR`, `PUBLIC_URL`, `RETENTION_DAYS`, `SMTP_*` m.fl.).
 
 ## 5. Driftsättning
 
-Kamera, mikrofon, platstjänst och installation på hemskärmen kräver **HTTPS**. Det ingår hos alla alternativ nedan.
+Kamera, mikrofon och installation på hemskärmen kräver **HTTPS**. Det ingår i alla alternativ nedan. Signerade
+dokument sparas i SQLite, så **servern behöver en beständig disk**.
 
-**A. Render (enklast, ca 7 USD/mån):**
+**A. Render (enklast, ca 7 USD/mån + 0,25 USD/GB disk):**
 1. Pusha repot till GitHub.
-2. På render.com: *New → Blueprint* och välj repot (`render.yaml` finns med).
-3. Fyll i `ANTHROPIC_API_KEY`. `APP_ACCESS_CODE` genereras automatiskt och visas under *Environment*.
-4. Öppna adressen på telefonen, ange åtkomstkoden under *Inställningar* och välj *Lägg till på hemskärmen*.
+2. På render.com: *New → Blueprint* och välj repot. `render.yaml` skapar tjänsten och en disk på 1 GB monterad
+   på `/var/data`.
+3. Fyll i `ANTHROPIC_API_KEY` och sätt `PUBLIC_URL` till appens adress (t.ex. `https://byggkompis.onrender.com`).
+   `APP_ACCESS_CODE` genereras automatiskt och visas under *Environment*.
+4. Öppna adressen i mobilen, ange åtkomstkoden under *Inställningar*, fyll i företagsprofil och prislista, och välj
+   *Lägg till på hemskärmen*.
 
 **B. Docker på egen server (VPS, t.ex. Hetzner eller DigitalOcean, ca 5–6 €/mån):**
 
@@ -120,73 +167,104 @@ docker build -t byggkompis .
 ```
 
 ```bash
-docker run -d --restart unless-stopped -p 3000:3000 --env-file .env byggkompis
+docker run -d --restart unless-stopped -p 3000:3000 -v byggkompis-data:/app/data --env-file .env byggkompis
 ```
 
-Lägg en omvänd proxy med automatiskt TLS framför, t.ex. Caddy: `byggkompis.example.se { reverse_proxy localhost:3000 }`.
+Lägg en omvänd proxy med automatiskt TLS framför, t.ex. Caddy: `offert.mittforetag.se { reverse_proxy localhost:3000 }`.
+Säkerhetskopiera volymen (`byggkompis.sqlite`) regelbundet.
 
-**C. Fly.io / Railway:** Dockerfilen fungerar direkt. Sätt samma miljövariabler som secrets.
+**C. Fly.io / Railway:** Dockerfilen fungerar direkt. Montera en volym på `/app/data` och sätt samma miljövariabler
+som secrets.
 
 **Efter driftsättning:**
-- Sätt en månadsgräns för utgifter i Claude Console (Settings → Limits).
-- Om offerter ska mejlas från servern: sätt `SMTP_*`, t.ex. via Brevo, Postmark eller företagets egen mejlserver.
-- För App Store eller Google Play kan PWA:n paketeras med Capacitor eller PWABuilder. Apple tar 99 USD/år och Google 25 USD en gång.
+- Sätt en månadsgräns för utgifter i Claude Console (*Settings → Limits*).
+- Sätt `SMTP_*` (t.ex. Brevo, Postmark eller företagets mejlserver) så kan länkar och fakturor skickas från servern och
+  företaget få mejl när kunden godkänt. Mejl till företaget skickas till e-postadressen i företagsprofilen.
+- Kör bara en instans. SQLite-filen ska inte delas mellan flera servrar.
 
 ## 6. Kostnadsuppskattning
 
-Antaganden: Anthropics listpriser för Claude Opus 5.5 är 4 USD per miljon tokens in och 20 USD per miljon tokens ut,
-och webbsökning kostar 10 USD per 1 000 sökningar. Kursen antas vara 1 USD ≈ 10 kr, så kontrollera den aktuella kursen.
-Servern loggar den uppskattade kostnaden för varje anrop (`[analyze] … cost≈$0.18`), så kalkylen kan stämmas av mot
-verkliga siffror efter första veckan.
+Antaganden: Anthropics listpris för Claude Opus 5.5 är 4 USD per miljon tokens in och 20 USD per miljon tokens ut.
+Kursen antas vara 1 USD ≈ 10 kr, så kontrollera aktuell kurs. Ingen webbsökning görs längre, vilket gör varje jobb
+billigare än i förra versionen. Servern loggar den uppskattade kostnaden för varje anrop (`[analyze] … cost≈$0.18`),
+så kalkylen kan stämmas av mot verkliga siffror efter första veckan.
 
 | Anrop | Vad som går åt | Kostnad per anrop |
 |---|---|---|
-| Analys (3 bilder) | ~8–12 k tokens in, ~6–15 k ut (svar + tänkande) | **0,15–0,35 USD (≈ 1,5–3,5 kr)** |
-| Uppdatering efter svar | som analys + tidigare plan | 0,15–0,35 USD |
-| Prissökning (~8 rader) | 5–8 sökningar + 40–120 k tokens sökresultat in | **0,30–0,70 USD (≈ 3–7 kr)** |
-| **Typiskt projekt** (analys + 1 uppdatering + priser) | | **≈ 0,60–1,40 USD (6–14 kr)** |
+| Kalkyl (3 bilder) | ~8–12 k tokens in, ~6–15 k ut (svar + tänkande) | **0,15–0,35 USD (≈ 1,5–3,5 kr)** |
+| Uppdatering efter svar på följdfrågor | som kalkyl + tidigare förslag | 0,15–0,35 USD |
+| ÄTA (1–2 bilder, effort medium) | ~3–6 k in, ~2–6 k ut | **0,05–0,15 USD (≈ 0,5–1,5 kr)** |
+| Signering, status, faktura, CSV | ingen AI | 0 |
+| **Typiskt jobb** (kalkyl + 1 uppdatering + 1 ÄTA) | | **≈ 0,35–0,85 USD (3,5–8,5 kr)** |
 
-| Scenario | Projekt/mån | AI | Drift | **Totalt/mån** |
+| Scenario | Jobb/mån | AI | Drift | **Totalt/mån** |
 |---|---|---|---|---|
-| Ett hantverksföretag (pilot) | 50 | 30–70 USD | 7 USD | **≈ 400–800 kr** |
-| Litet företag med 5 montörer | 250 | 150–350 USD | 7–25 USD | **≈ 1 600–3 800 kr** |
-| Publik app, 1 000 aktiva användare | 3 000 | 1 800–4 200 USD | 25–50 USD | **≈ 18 000–43 000 kr** |
+| Enmansföretag | 20 | 7–17 USD | 7 USD | **≈ 150–250 kr** |
+| Firma med 5 hantverkare | 100 | 35–85 USD | 7–10 USD | **≈ 450–950 kr** |
+| SaaS, 200 företag | 4 000 | 1 400–3 400 USD | 25–60 USD | **≈ 14 000–35 000 kr** |
 
-Övriga kostnader: domän ca 150 kr/år, SMTP 0–150 kr/mån och apputgivning enligt ovan.
+Övriga kostnader: domän ca 150 kr/år och SMTP 0–150 kr/mån. SMS skickas från hantverkarens egen telefon och kostar
+inget extra. Ett SMS-API (t.ex. 46elks, ca 0,5 kr/SMS) kan läggas till om utskicket ska ske från servern.
 
-**Sätt att sänka kostnaden:** sätt `CLAUDE_MODEL=claude-sonnet-5-5` (hälften av Opus-priset per token; testa då
-kvaliteten på dina vanligaste jobb), låt prissökningen vara frivillig (det gör den redan) och cacha priser per ort och
-vara i 24 h. För en publik app bör en prenumeration (t.ex. 49–99 kr/mån för privat, 299–499 kr/mån för företag)
-eller ett tak på antal analyser per användare täcka AI-kostnaden.
+**Prissättning som SaaS:** med 299–499 kr per användare och månad täcks AI-kostnaden (oftast under 50 kr per
+användare) med god marginal. Konkurrerande hantverkarsystem kostar ofta 300–800 kr per användare och månad.
 
-**Vidareutveckling till skarp produkt** (konton och molnsynk, ROT-fil till Skatteverket, Fortnox-export, OCR,
-butiksintegrationer, appbutiker, GDPR-dokumentation): räkna grovt med 6–12 veckors utveckling för en erfaren utvecklare.
+**Sänka kostnaden:** `CLAUDE_MODEL=claude-sonnet-5-5` kostar hälften per token. Testa då kvaliteten på dina vanligaste
+jobb först.
 
-## 7. Tester
+## 7. Nästa steg (inte byggt ännu)
+
+- **BankID-signering.** Kräver avtal med en e-legitimationsleverantör (t.ex. Criipto, Signicat, Scrive eller ZealiD,
+  ca 2–10 kr per signering plus månadsavgift). Signeringssidan är byggd så att BankID kan läggas till som ett andra
+  alternativ bredvid ritad signatur. Avtal om hantverkstjänster är formfria i Sverige, och den ritade signaturen med
+  loggning är en enkel elektronisk underskrift. BankID ger starkare bevisvärde.
+- **Konton och molnsynk** så att flera i företaget delar jobb och prislista (i dag ligger de i en telefon).
+- **ROT-fil till Skatteverket** (XML) och direktexport till Fortnox/Visma via deras API i stället för CSV.
+- SMS-utskick från servern, påminnelse till kund som inte svarat, och kundens kopia som PDF via mejl.
+- Grov uppskattning: 6–10 veckors utveckling för en erfaren utvecklare till en skarp, säljbar produkt med konton och
+  BankID.
+
+## 8. Tester
 
 ```bash
 npm test
 ```
 
-31 enhets- och API-tester: spill och avrundning, rumsytor, moms, ROT/RUT inklusive tak och två köpare, fast pris,
-omvänd moms, öresavrundning, marginal, obligatoriska fakturafält, Claude-integrationen mot en låtsasklient
-(bildanrop, JSON-schema, avböjd förfrågan, trasigt svar, `pause_turn`, webbsökning, maxantal omgångar), validering,
-åtkomstkod, e-post och begränsning per IP.
+45 enhets- och API-tester. De täcker:
+- **Beräkningar:** spill och avrundning, prissättning med egen prislista, materialpåslag, ROT/RUT med tak och två
+  köpare, fast pris, omvänd moms, öresavrundning, marginal, obligatoriska fält och CSV.
+- **Kontroller:** personnummer, samordningsnummer, org.nr och fastighetsbeteckning.
+- **Claude-integrationen** mot en låtsasklient: bildanrop, JSON-schema, avböjd förfrågan, avbrutet svar.
+- **Skicka och signera:**
+  - utskick, kundvy utan marginal, signering med ROT-uppgifter och BRF;
+  - avböja, återkalla, utgången länk, dubbel signering och felaktig signatur;
+  - gallring, e-post och begränsning per IP.
 
 ```bash
 npm run test:e2e
 ```
 
-Ett end-to-end-test i Chromium med mobilskärm går igenom hela flödet: foto → mått → analys → svar på följdfråga →
-inköpslista (ändra mängd) → priser → arbetssteg → företagsläge → offert med ROT → faktura med fast pris och bara
-totalsumma → omvänd moms → omladdning (data finns kvar). Testet underkänns om webbläsaren loggar något fel.
-Med `SCREENSHOTS=mapp` sparas skärmbilder och en PDF-faktura.
+End-to-end-testet kör två webbläsare i Chromium: hantverkarens mobil och kundens mobil. Det går igenom:
+1. Företagsprofil med logga och egen prislista.
+2. Nytt jobb med foto och mått, AI-kalkyl och svar på följdfrågor.
+3. Kalkyl med eget timpris, där summan kontrolleras mot den delade beräkningskoden.
+4. Offert som skickas som länk.
+5. Kunden öppnar länken, får fel för ogiltigt personnummer, fyller i ROT-uppgifter, ritar signatur och godkänner.
+6. Statusen och ROT-uppgifterna kommer tillbaka till hantverkaren och kalkylen låses.
+7. ÄTA med AI, godkänd av kunden.
+8. Faktura med ÄTA och faktisk tid, PDF och CSV-export.
 
-## 8. Viktigt att känna till
+Testet underkänns om någon av webbläsarna loggar ett fel. Med `SCREENSHOTS=mapp` sparas skärmbilder och en PDF.
+
+## 9. Viktigt att känna till
 
 - **ROT/RUT-reglerna** gäller 2026 (ROT 30 %, max 50 000 kr; RUT 50 %, max 75 000 kr inklusive ROT; endast arbete).
-  De ligger i `public/shared/invoice.js` (`TAX_RULES`) och behöver ses över varje årsskifte mot skatteverket.se.
-- **AI:ns mängder och råd är förslag.** Mät själv innan du beställer stora mängder. El-arbete kräver registrerat
-  elinstallationsföretag och våtrum bör göras av certifierat företag. Appen flaggar sådant med *Kräver fackman*.
-- **Integritet:** bilder skickas till Anthropic vid analys. Kunduppgifter och personnummer sparas bara i telefonen och
-  lämnar den bara om du mejlar via servern. Vid publik lansering behövs integritetspolicy och personuppgiftsbiträdesavtal.
+  De ligger i `public/shared/invoice.js` (`TAX_RULES`) och behöver ses över vid varje årsskifte mot skatteverket.se.
+- **AI:ns timmar och mängder är förslag.** Hantverkaren ansvarar för kalkylen. Appen visar vilka priser som är
+  uppskattade och flaggar arbeten som kräver behörighet (el, våtrum).
+- **Integritet (GDPR):**
+  - Bilder skickas till Anthropic vid analys.
+  - Kundens personnummer och fastighetsuppgifter sparas på servern tillsammans med signaturen, så att godkännandet kan
+    bevisas. De gallras efter `RETENTION_DAYS` (standard 365 dagar).
+  - Företaget är personuppgiftsansvarigt. Inför skarp drift behövs integritetspolicy, personuppgiftsbiträdesavtal med
+    driftleverantören och Anthropic, och en rutin för säkerhetskopior.
